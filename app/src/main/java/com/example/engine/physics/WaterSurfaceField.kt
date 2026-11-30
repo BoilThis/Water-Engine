@@ -132,13 +132,17 @@ class WaterSurfaceField {
         }
     }
 
-    fun stampWake(x: Float, z: Float, vx: Float, vz: Float) {
+    fun stampWake(x: Float, z: Float, vx: Float, vz: Float, dt: Float) {
         val speed = sqrt(vx * vx + vz * vz)
-        if (speed < 0.35f) return
+        if (speed < 0.35f || dt <= 0f) return
         val inv = 1f / speed
-        val amp = (0.045f * speed).coerceAtMost(0.22f)
+        // A rate, not a per-frame dump. One pass of the hull leaves a short trail.
+        // The old 0.14 m stamp every frame piled up to several meters and the
+        // texture clipped that whole track to white.
+        val rate = (0.12f * speed).coerceIn(0.05f, 0.45f)
+        val amp = rate * dt.coerceIn(0f, 0.05f)
         wakeField.stamp(x + vx * inv * 1.8f, z + vz * inv * 1.8f, amp)
-        wakeField.stamp(x - vx * inv * 1.5f, z - vz * inv * 1.5f, amp * 0.65f)
+        wakeField.stamp(x - vx * inv * 1.5f, z - vz * inv * 1.5f, amp * 0.45f)
     }
 
     fun stepSurfaceFields(dt: Float, camX: Float, camZ: Float, params: SimulationParams) {

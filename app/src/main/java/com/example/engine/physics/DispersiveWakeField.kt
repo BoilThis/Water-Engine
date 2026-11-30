@@ -75,7 +75,7 @@ class DispersiveWakeField(
         if (!hasOrigin) return
         val cx = (worldX - originX) / texel
         val cz = (worldZ - originZ) / texel
-        val radius = 2.2f
+        val radius = 1.35f
         val r2 = radius * radius
         val x0 = (cx - radius).toInt().coerceIn(0, resolution - 1)
         val x1 = (cx + radius).toInt().coerceIn(0, resolution - 1)
@@ -92,7 +92,7 @@ class DispersiveWakeField(
         }
     }
 
-    fun step(dt: Float, waveSpeed: Float = 5.4f, friction: Float = 0.986f) {
+    fun step(dt: Float, waveSpeed: Float = 5.4f, friction: Float = 0.993f) {
         val safeDt = dt.coerceIn(0f, 0.033f)
         if (safeDt <= 0f) {
             packUpload()
@@ -107,7 +107,10 @@ class DispersiveWakeField(
                 val i = row + ix
                 val lap = height[i - 1] + height[i + 1] + height[i - resolution] + height[i + resolution] - 4f * height[i]
                 velocity[i] = (velocity[i] + c2 * lap * safeDt * invR) * damp
-                nextH[i] = (height[i] + velocity[i] * safeDt) * damp
+                val hNext = (height[i] + velocity[i] * safeDt) * damp
+                // Stay inside the texture's linear range (±0.35 m). Above that the
+                // shader reads a flat white wake instead of a trail.
+                nextH[i] = hNext.coerceIn(-0.18f, 0.18f)
             }
         }
         for (i in 0 until cellCount) height[i] = nextH[i]
