@@ -1,0 +1,290 @@
+package com.example.engine.model
+
+enum class SimulationMode {
+    OPEN_OCEAN,
+    COASTAL_SHORE,
+    PARTICLE_TANK
+}
+
+enum class CameraViewMode(val label: String) {
+    ORBIT("Orbit"),
+    WATERLINE_SPLIT("Split"),
+    UNDERWATER("Dive")
+}
+
+enum class QualityTier(
+    val gridResolution: Int,
+    val pbfParticleCount: Int,
+    val fboScale: Float,
+    val cloudSteps: Int,
+    val ssfrBlurRadius: Int,
+    val label: String
+) {
+    LOW(
+        gridResolution = 72,
+        pbfParticleCount = 520,
+        fboScale = 0.62f,
+        cloudSteps = 4,
+        ssfrBlurRadius = 3,
+        label = "LOW"
+    ),
+    MEDIUM(
+        gridResolution = 104,
+        pbfParticleCount = 860,
+        fboScale = 0.80f,
+        cloudSteps = 6,
+        ssfrBlurRadius = 4,
+        label = "MED"
+    ),
+    HIGH(
+        gridResolution = 144,
+        pbfParticleCount = 1220,
+        fboScale = 1.0f,
+        cloudSteps = 8,
+        ssfrBlurRadius = 5,
+        label = "HIGH"
+    )
+}
+
+enum class TouchMode {
+    ORBIT_CAMERA,
+    STIR_WATER
+}
+
+enum class PropKind {
+    BUOY,
+    CRATE,
+    BOAT
+}
+
+enum class SimulationPreset(
+    val mode: SimulationMode,
+    val titleResKey: String
+) {
+    TROPICAL_COVE(SimulationMode.COASTAL_SHORE, "tropical_cove"),
+    GOLDEN_HOUR(SimulationMode.COASTAL_SHORE, "golden_hour"),
+    OPEN_OCEAN(SimulationMode.OPEN_OCEAN, "open_ocean"),
+    ATLANTIC_STORM(SimulationMode.OPEN_OCEAN, "atlantic_storm"),
+    DAM_BREAK(SimulationMode.PARTICLE_TANK, "dam_break"),
+    WAVE_CHAMBER(SimulationMode.PARTICLE_TANK, "wave_chamber")
+}
+
+data class SimulationParams(
+    val mode: SimulationMode = SimulationMode.COASTAL_SHORE,
+    val activePreset: SimulationPreset = SimulationPreset.TROPICAL_COVE,
+    val qualityTier: QualityTier = QualityTier.HIGH,
+    val autoQualityEnabled: Boolean = true,
+    val cameraViewMode: CameraViewMode = CameraViewMode.ORBIT,
+    val paused: Boolean = false,
+    // Wave & Wind
+    val windSpeed: Float = 8.5f,            // 1..30 m/s
+    val windDirectionDeg: Float = 215f,     // 0..360 deg (toward shore in Coastal)
+    val waveHeight: Float = 0.72f,          // 0.1..2.4 m
+    val choppiness: Float = 0.62f,          // 0.0..1.35
+    val timeScale: Float = 1.0f,
+    // Optics & Lighting
+    val sunElevationDeg: Float = 38f,       // 6..80 deg
+    val sunAzimuthDeg: Float = 205f,
+    val cloudCoverage: Float = 0.44f,       // 0.0..1.0
+    val fresnelStrength: Float = 0.94f,     // 0.2..1.5
+    val foamThreshold: Float = 0.48f,       // 0.15..0.95
+    val surfaceDetail: Float = 0.62f,       // 0.0..1.0 (smooth glass -> crisp wind micro-facets)
+    val subsurfaceIntensity: Float = 1.02f, // 0.0..1.6
+    val causticIntensity: Float = 1.25f,    // 0.0..1.8
+    val waterClarity: Float = 0.86f,        // 0.15..1.0
+    val godRaysIntensity: Float = 1.05f,    // 0.0..1.5
+    // Weather & Vessels
+    val rainEnabled: Boolean = false,
+    val rainIntensity: Float = 0.65f,
+    val sprayEnabled: Boolean = true,
+    val boatAutopilot: Boolean = true,
+    // PBF Particle Tank
+    val tankLiquidSurface: Boolean = true,
+    val pbfSubsteps: Int = 3,               // 2..5
+    val surfaceTension: Float = 0.35f,      // 0.0..1.0
+    val viscosity: Float = 0.14f,           // 0.02..0.5
+    val paddleEnabled: Boolean = false
+) {
+    companion object {
+        fun forPreset(
+            preset: SimulationPreset,
+            currentQuality: QualityTier = QualityTier.HIGH,
+            autoQuality: Boolean = true
+        ): SimulationParams = when (preset) {
+            SimulationPreset.TROPICAL_COVE -> SimulationParams(
+                mode = SimulationMode.COASTAL_SHORE,
+                activePreset = preset,
+                qualityTier = currentQuality,
+                autoQualityEnabled = autoQuality,
+                cameraViewMode = CameraViewMode.ORBIT,
+                windSpeed = 9.0f,
+                windDirectionDeg = 215f,
+                waveHeight = 0.72f,
+                choppiness = 0.65f,
+                sunElevationDeg = 34f,
+                sunAzimuthDeg = 200f,
+                cloudCoverage = 0.48f,
+                fresnelStrength = 0.96f,
+                foamThreshold = 0.50f,
+                surfaceDetail = 0.56f,
+                subsurfaceIntensity = 1.06f,
+                causticIntensity = 1.35f,
+                waterClarity = 0.88f,
+                godRaysIntensity = 1.12f,
+                rainEnabled = false,
+                sprayEnabled = true,
+                boatAutopilot = true,
+                paddleEnabled = false
+            )
+
+            SimulationPreset.GOLDEN_HOUR -> SimulationParams(
+                mode = SimulationMode.COASTAL_SHORE,
+                activePreset = preset,
+                qualityTier = currentQuality,
+                autoQualityEnabled = autoQuality,
+                cameraViewMode = CameraViewMode.ORBIT,
+                windSpeed = 10.5f,
+                windDirectionDeg = 212f,
+                waveHeight = 0.88f,
+                choppiness = 0.72f,
+                sunElevationDeg = 9.5f,
+                sunAzimuthDeg = 192f,
+                cloudCoverage = 0.46f,
+                fresnelStrength = 1.08f,
+                foamThreshold = 0.48f,
+                surfaceDetail = 0.54f,
+                subsurfaceIntensity = 1.24f,
+                causticIntensity = 1.15f,
+                waterClarity = 0.84f,
+                godRaysIntensity = 1.22f,
+                rainEnabled = false,
+                sprayEnabled = true,
+                boatAutopilot = true,
+                paddleEnabled = false
+            )
+
+            SimulationPreset.OPEN_OCEAN -> SimulationParams(
+                mode = SimulationMode.OPEN_OCEAN,
+                activePreset = preset,
+                qualityTier = currentQuality,
+                autoQualityEnabled = autoQuality,
+                cameraViewMode = CameraViewMode.ORBIT,
+                windSpeed = 13.5f,
+                windDirectionDeg = 135f,
+                waveHeight = 1.15f,
+                choppiness = 0.84f,
+                sunElevationDeg = 26f,
+                sunAzimuthDeg = 200f,
+                cloudCoverage = 0.52f,
+                fresnelStrength = 1.05f,
+                foamThreshold = 0.48f,
+                surfaceDetail = 0.62f,
+                subsurfaceIntensity = 1.05f,
+                causticIntensity = 0.40f,
+                waterClarity = 0.62f,
+                godRaysIntensity = 0.92f,
+                rainEnabled = false,
+                sprayEnabled = true,
+                boatAutopilot = true,
+                paddleEnabled = false
+            )
+
+            SimulationPreset.ATLANTIC_STORM -> SimulationParams(
+                mode = SimulationMode.OPEN_OCEAN,
+                activePreset = preset,
+                qualityTier = currentQuality,
+                autoQualityEnabled = autoQuality,
+                cameraViewMode = CameraViewMode.ORBIT,
+                windSpeed = 24.5f,
+                windDirectionDeg = 160f,
+                waveHeight = 2.00f,
+                choppiness = 0.98f,
+                sunElevationDeg = 14f,
+                sunAzimuthDeg = 195f,
+                cloudCoverage = 0.86f,
+                fresnelStrength = 1.12f,
+                foamThreshold = 0.44f,
+                surfaceDetail = 0.64f,
+                subsurfaceIntensity = 0.94f,
+                causticIntensity = 0.22f,
+                waterClarity = 0.44f,
+                godRaysIntensity = 0.55f,
+                rainEnabled = true,
+                rainIntensity = 0.85f,
+                sprayEnabled = true,
+                boatAutopilot = true,
+                paddleEnabled = false
+            )
+
+            SimulationPreset.DAM_BREAK -> SimulationParams(
+                mode = SimulationMode.PARTICLE_TANK,
+                activePreset = preset,
+                qualityTier = currentQuality,
+                autoQualityEnabled = autoQuality,
+                cameraViewMode = CameraViewMode.ORBIT,
+                sunElevationDeg = 46f,
+                sunAzimuthDeg = 215f,
+                cloudCoverage = 0.35f,
+                tankLiquidSurface = true,
+                pbfSubsteps = 3,
+                surfaceTension = 0.38f,
+                viscosity = 0.12f,
+                paddleEnabled = false,
+                rainEnabled = false,
+                boatAutopilot = false
+            )
+
+            SimulationPreset.WAVE_CHAMBER -> SimulationParams(
+                mode = SimulationMode.PARTICLE_TANK,
+                activePreset = preset,
+                qualityTier = currentQuality,
+                autoQualityEnabled = autoQuality,
+                cameraViewMode = CameraViewMode.ORBIT,
+                sunElevationDeg = 40f,
+                sunAzimuthDeg = 200f,
+                cloudCoverage = 0.40f,
+                tankLiquidSurface = true,
+                pbfSubsteps = 3,
+                surfaceTension = 0.32f,
+                viscosity = 0.10f,
+                paddleEnabled = true,
+                rainEnabled = false,
+                boatAutopilot = false
+            )
+        }
+    }
+}
+
+/**
+ * Reusable query response for game integrations (buoyancy, fishing bobbers, AI navigation).
+ */
+data class WaterSample(
+    val height: Float,
+    val normalX: Float,
+    val normalY: Float,
+    val normalZ: Float,
+    val seabedHeight: Float,
+    val waterDepth: Float,
+    val foamFactor: Float
+)
+
+data class RippleEvent(
+    var x: Float = 0f,
+    var z: Float = 0f,
+    var startTime: Float = -100f,
+    var amplitude: Float = 0f,
+    var speed: Float = 4.2f
+)
+
+data class EngineTelemetry(
+    val fps: Int = 60,
+    val activeMode: SimulationMode = SimulationMode.COASTAL_SHORE,
+    val qualityTier: QualityTier = QualityTier.HIGH,
+    val autoQualityEnabled: Boolean = true,
+    val cameraViewMode: CameraViewMode = CameraViewMode.ORBIT,
+    val isUnderwater: Boolean = false,
+    val propCount: Int = 0,
+    val particleCount: Int = 0,
+    val simTick: Long = 0L,
+    val shaderError: String? = null
+)
