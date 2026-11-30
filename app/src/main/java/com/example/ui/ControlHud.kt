@@ -84,6 +84,7 @@ import com.example.engine.model.SimulationMode
 import com.example.engine.model.SimulationParams
 import com.example.engine.model.SimulationPreset
 import com.example.engine.model.TouchMode
+import com.example.engine.model.WaterColorMode
 import com.example.ui.theme.AbyssalSlate
 import com.example.ui.theme.BuoySafetyAmber
 import com.example.ui.theme.GlassHairlineBorder
@@ -831,6 +832,30 @@ private fun PhysicsTabContent(
             testTag = "slider_wind_dir",
             onValueChange = { v -> onUpdateParams { it.copy(windDirectionDeg = v) } }
         )
+        ParamSliderRow(
+            label = stringResource(R.string.label_peak_wavelength),
+            valueText = "${params.peakWavelengthM.roundToInt()} m",
+            value = params.peakWavelengthM,
+            range = 12f..160f,
+            testTag = "slider_peak_wavelength",
+            onValueChange = { v -> onUpdateParams { it.copy(peakWavelengthM = v) } }
+        )
+        ParamSliderRow(
+            label = stringResource(R.string.label_cross_wind),
+            valueText = "${(params.crossWind * 100).roundToInt()}%",
+            value = params.crossWind,
+            range = 0f..1f,
+            testTag = "slider_cross_wind",
+            onValueChange = { v -> onUpdateParams { it.copy(crossWind = v) } }
+        )
+        ParamSliderRow(
+            label = stringResource(R.string.label_foam_decay),
+            valueText = "${"%.1f".format(params.foamDecayTime)} s",
+            value = params.foamDecayTime,
+            range = 0.6f..10f,
+            testTag = "slider_foam_decay",
+            onValueChange = { v -> onUpdateParams { it.copy(foamDecayTime = v) } }
+        )
     }
 
     // Scalable Quality LOD Selector with AUTO 60 FPS Adaptive Mode
@@ -958,6 +983,22 @@ private fun OpticsTabContent(
         range = 0.2f..1.0f,
         testTag = "slider_water_clarity",
         onValueChange = { v -> onUpdateParams { it.copy(waterClarity = v) } }
+    )
+    ToggleRow(
+        label = stringResource(R.string.label_jerlov),
+        checked = params.colorMode == WaterColorMode.JERLOV,
+        testTag = "switch_jerlov",
+        onCheckedChange = { on ->
+            onUpdateParams {
+                it.copy(colorMode = if (on) WaterColorMode.JERLOV else WaterColorMode.ARTIST)
+            }
+        }
+    )
+    ToggleRow(
+        label = stringResource(R.string.label_ssr),
+        checked = params.ssrEnabled,
+        testTag = "switch_ssr",
+        onCheckedChange = { on -> onUpdateParams { it.copy(ssrEnabled = on) } }
     )
     ParamSliderRow(
         label = stringResource(R.string.label_god_rays),

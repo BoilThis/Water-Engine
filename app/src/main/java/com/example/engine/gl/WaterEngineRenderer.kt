@@ -10,6 +10,7 @@ import com.example.engine.model.QualityTier
 import com.example.engine.model.SimulationMode
 import com.example.engine.model.SimulationParams
 import com.example.engine.model.SimulationPreset
+import com.example.engine.model.WaterColorMode
 import com.example.engine.physics.AdaptiveFrameGovernor
 import com.example.engine.physics.BuoyancySolver
 import com.example.engine.physics.FftOceanSpectrum
@@ -22,6 +23,7 @@ import java.util.concurrent.ConcurrentLinkedQueue
 import javax.microedition.khronos.egl.EGLConfig
 import javax.microedition.khronos.opengles.GL10
 import kotlin.math.cos
+import kotlin.math.floor
 import kotlin.math.hypot
 import kotlin.math.sin
 
@@ -45,7 +47,8 @@ private data class RockPlacement(val x: Float, val z: Float, val sx: Float, val 
  * - Vivid sunlit azure sky with sculpted cumulus & wispy cirrus clouds
  * - Multi-Cascade 2D FFT Tessendorf ocean (64x64 swell + 64x64 chop + dual 256x256 mipmapped
  *   capillary normal maps), GGX sun glitter path & underwater Snell's Window
- * - Infinite-resolution 32-node drifting Kelvin V-wake + 3-scale cellular bubble lace
+ * - Clipmap rings to the horizon, world-locked foam, dispersive wake, Jerlov color, SSR
+ * - GPU butterfly IFFT for cascade height when RGBA16F is available, else the CPU grids
  * - Swaying coconut palms, smooth coastal granite boulders & detailed patrol cruiser
  * - Underwater volumetric god rays, waterline split meniscus & surfacing lens droplets
  * - Screen-Space Fluid Rendering (SSFR) with narrow-range bilateral smoothing for the 3D Particle Tank
@@ -117,6 +120,11 @@ class WaterEngineRenderer(
     private var fftMicroTexA = 0
     private var fftMicroTexB = 0
     private var maxAnisotropy = 1f
+    private val gpuFft = GpuButterflyFft()
+    private var foamTex = 0
+    private var wakeTex = 0
+    private var clipOuter = 80f
+    private val clipSnap = 2.2f
 
     // Dynamic GPU streaming buffers
     private var pbfInstanceVbo = 0
@@ -238,6 +246,7 @@ class WaterEngineRenderer(
         initWeatherBuffer()
         initRainDrops()
         initFftTextures()
+        initWorldFieldTextures()
 
         val initial = latestParams
         governor.reset(initial.qualityTier)
@@ -296,17 +305,32 @@ class WaterEngineRenderer(
         } else {
             waterSurface.stepFftSpectrum(simTime, params, scaledDt)
             uploadFftTextures(forceMicro = false)
+            if (gpuFft.ready) {
+                val fft = waterSurface.fftSpectrum
+                gpuFft.transform(fft.packedHeightRe, fft.packedHeightIm)
+            }
+            val camX = camera.camPos[0]
+            val camZ = camera.camPos[2]
             if (!params.paused) {
                 buoyancy.step(scaledDt, simTime, params, waterSurface)
+                waterSurface.wakeField.recenter(camX, camZ)
+                for (body in buoyancy.bodies) {
+                    waterSurface.stampWake(body.x, body.z, body.vx, body.vz)
+                }
                 waterSurface.stepWakeDrift(scaledDt, params)
                 stepCoastalRockSplashes(scaledDt, params)
                 stepRain(scaledDt, params)
                 waterSurface.syncRippleUniforms()
                 waterSurface.syncWakeUniforms()
             }
+            camera.update(dt, simTime, params, waterSurface)
+            waterSurface.stepSurfaceFields(scaledDt, camera.camPos[0], camera.camPos[2], params)
+            uploadWorldFieldTextures()
         }
 
-        camera.update(dt, simTime, params, waterSurface)
+        if (params.mode == SimulationMode.PARTICLE_TANK) {
+            camera.update(dt, simTime, params, waterSurface)
+        }
 
         val sunDir = computeSunDir(params.sunElevationDeg, params.sunAzimuthDeg)
         val stormFactor = computeStormFactor(params)
@@ -626,6 +650,59 @@ class WaterEngineRenderer(
         GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, 0)
     }
 
+    private fun initWorldFieldTextures() {
+        if (foamTex != 0 || wakeTex != 0) {
+            GLES30.glDeleteTextures(2, intArrayOf(foamTex, wakeTex), 0)
+            foamTex = 0
+            wakeTex = 0
+        }
+        val ids = IntArray(2)
+        GLES30.glGenTextures(2, ids, 0)
+        foamTex = ids[0]
+        wakeTex = ids[1]
+        allocFieldTexture(foamTex, waterSurface.foamField.resolution)
+        allocFieldTexture(wakeTex, waterSurface.wakeField.resolution)
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, 0)
+        gpuFft.init()
+    }
+
+    private fun allocFieldTexture(texId: Int, size: Int) {
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, texId)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_LINEAR)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_LINEAR)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_S, GLES30.GL_CLAMP_TO_EDGE)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_CLAMP_TO_EDGE)
+        GLES30.glTexImage2D(
+            GLES30.GL_TEXTURE_2D,
+            0,
+            GLES30.GL_RGBA8,
+            size,
+            size,
+            0,
+            GLES30.GL_RGBA,
+            GLES30.GL_UNSIGNED_BYTE,
+            null
+        )
+    }
+
+    private fun uploadWorldFieldTextures() {
+        val foam = waterSurface.foamField
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, foamTex)
+        GLES30.glTexSubImage2D(
+            GLES30.GL_TEXTURE_2D, 0, 0, 0,
+            foam.resolution, foam.resolution,
+            GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, foam.upload
+        )
+        val wake = waterSurface.wakeField
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, wakeTex)
+        GLES30.glTexSubImage2D(
+            GLES30.GL_TEXTURE_2D, 0, 0, 0,
+            wake.resolution, wake.resolution,
+            GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, wake.upload
+        )
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, 0)
+    }
+
     private fun configureFftTexture(texId: Int, size: Int, useMipmaps: Boolean) {
         GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, texId)
         GLES30.glTexParameteri(
@@ -767,7 +844,14 @@ class WaterEngineRenderer(
     private fun rebuildTerrainAndWaterMeshes(quality: QualityTier, mode: SimulationMode) {
         waterMesh?.destroy()
         seabedMesh?.destroy()
-        waterMesh = MeshBuilder.createWaterGrid(quality.gridResolution)
+        val rings = when (quality) {
+            QualityTier.LOW -> 4
+            QualityTier.MEDIUM -> 5
+            QualityTier.HIGH -> 6
+        }
+        val clip = MeshBuilder.createClipmapWater(rings)
+        waterMesh = clip.first
+        clipOuter = clip.second
         seabedMesh = MeshBuilder.createSeabedGrid(quality.gridResolution, mode, waterSurface)
     }
 
@@ -858,7 +942,7 @@ class WaterEngineRenderer(
         GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
         GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, fftNormTex0)
         GLES30.glUniform1i(GLES30.glGetUniformLocation(seabedProg, "uNormTex0"), 0)
-        GLES30.glUniform1f(GLES30.glGetUniformLocation(seabedProg, "uTileL0"), FftOceanSpectrum.L0)
+        GLES30.glUniform1f(GLES30.glGetUniformLocation(seabedProg, "uTileL0"), waterSurface.fftSpectrum.tileL0)
 
         GLES30.glBindVertexArray(mesh.vao)
         GLES30.glDrawElements(GLES30.GL_TRIANGLES, mesh.indexCount, GLES30.GL_UNSIGNED_INT, 0)
@@ -941,7 +1025,7 @@ class WaterEngineRenderer(
             GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
             GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, fftNormTex0)
             GLES30.glUniform1i(GLES30.glGetUniformLocation(solidProg, "uNormTex0"), 0)
-            GLES30.glUniform1f(GLES30.glGetUniformLocation(solidProg, "uTileL0"), FftOceanSpectrum.L0)
+            GLES30.glUniform1f(GLES30.glGetUniformLocation(solidProg, "uTileL0"), waterSurface.fftSpectrum.tileL0)
 
             val locModel = GLES30.glGetUniformLocation(solidProg, "uModel")
             val locColor = GLES30.glGetUniformLocation(solidProg, "uColor")
@@ -984,9 +1068,17 @@ class WaterEngineRenderer(
         GLES30.glUniform1i(GLES30.glGetUniformLocation(waterProg, "uMode"), modeInt)
         GLES30.glUniform3f(
             GLES30.glGetUniformLocation(waterProg, "uTileLengths"),
-            FftOceanSpectrum.L0,
-            FftOceanSpectrum.L1,
-            FftOceanSpectrum.L2
+            waterSurface.fftSpectrum.tileL0,
+            waterSurface.fftSpectrum.tileL1,
+            waterSurface.fftSpectrum.tileL2
+        )
+        val originX = floor(camera.camPos[0] / clipSnap) * clipSnap
+        val originZ = floor(camera.camPos[2] / clipSnap) * clipSnap
+        GLES30.glUniform2f(GLES30.glGetUniformLocation(waterProg, "uClipOrigin"), originX, originZ)
+        GLES30.glUniform2f(
+            GLES30.glGetUniformLocation(waterProg, "uFarFade"),
+            clipOuter * 0.55f,
+            clipOuter * 0.92f
         )
 
         // Bind 5 Multi-Cascade JONSWAP 2D FFT textures
@@ -1029,6 +1121,41 @@ class WaterEngineRenderer(
             GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, targets.reflColorTex)
             GLES30.glUniform1i(GLES30.glGetUniformLocation(waterProg, "uReflTex"), 7)
         }
+
+        val foam = waterSurface.foamField
+        val wake = waterSurface.wakeField
+        GLES30.glActiveTexture(GLES30.GL_TEXTURE8)
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, foamTex)
+        GLES30.glUniform1i(GLES30.glGetUniformLocation(waterProg, "uFoamTex"), 8)
+        GLES30.glActiveTexture(GLES30.GL_TEXTURE9)
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, wakeTex)
+        GLES30.glUniform1i(GLES30.glGetUniformLocation(waterProg, "uWakeTex"), 9)
+        GLES30.glActiveTexture(GLES30.GL_TEXTURE10)
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, if (gpuFft.ready) gpuFft.heightTex else fftDispTex0)
+        GLES30.glUniform1i(GLES30.glGetUniformLocation(waterProg, "uGpuHeightTex"), 10)
+        GLES30.glUniform1i(GLES30.glGetUniformLocation(waterProg, "uUseGpuHeight"), if (gpuFft.ready) 1 else 0)
+        GLES30.glUniform1i(GLES30.glGetUniformLocation(waterProg, "uUseWorldFields"), if (foamTex != 0) 1 else 0)
+        GLES30.glUniform2f(GLES30.glGetUniformLocation(waterProg, "uFoamOrigin"), foam.originX, foam.originZ)
+        GLES30.glUniform2f(GLES30.glGetUniformLocation(waterProg, "uWakeOrigin"), wake.originX, wake.originZ)
+        GLES30.glUniform1f(GLES30.glGetUniformLocation(waterProg, "uFoamWorldSize"), foam.worldSize)
+        GLES30.glUniform1f(GLES30.glGetUniformLocation(waterProg, "uWakeWorldSize"), wake.worldSize)
+        val jerlov = params.colorMode == WaterColorMode.JERLOV
+        GLES30.glUniform1i(GLES30.glGetUniformLocation(waterProg, "uColorMode"), if (jerlov) 1 else 0)
+        GLES30.glUniform3f(
+            GLES30.glGetUniformLocation(waterProg, "uJerlovAbsorb"),
+            params.jerlov.absorbR,
+            params.jerlov.absorbG,
+            params.jerlov.absorbB
+        )
+        val ssrSteps = when {
+            !params.ssrEnabled -> 0
+            !hasSceneRefraction -> 0
+            camera.isUnderwater -> 0
+            governor.effectiveTier == QualityTier.LOW -> 0
+            governor.effectiveTier == QualityTier.MEDIUM -> 12
+            else -> 24
+        }
+        GLES30.glUniform1i(GLES30.glGetUniformLocation(waterProg, "uSsrSteps"), ssrSteps)
 
         GLES30.glUniform4fv(GLES30.glGetUniformLocation(waterProg, "uRipples"), WaterSurfaceField.MAX_RIPPLES, waterSurface.rippleUniforms, 0)
         GLES30.glUniform4fv(GLES30.glGetUniformLocation(waterProg, "uWakePoints"), WaterSurfaceField.MAX_WAKE_NODES, waterSurface.wakePointUniforms, 0)
@@ -1075,7 +1202,7 @@ class WaterEngineRenderer(
         GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
         GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, fftNormTex0)
         GLES30.glUniform1i(GLES30.glGetUniformLocation(solidProg, "uNormTex0"), 0)
-        GLES30.glUniform1f(GLES30.glGetUniformLocation(solidProg, "uTileL0"), FftOceanSpectrum.L0)
+        GLES30.glUniform1f(GLES30.glGetUniformLocation(solidProg, "uTileL0"), waterSurface.fftSpectrum.tileL0)
 
         val locModel = GLES30.glGetUniformLocation(solidProg, "uModel")
         val locColor = GLES30.glGetUniformLocation(solidProg, "uColor")

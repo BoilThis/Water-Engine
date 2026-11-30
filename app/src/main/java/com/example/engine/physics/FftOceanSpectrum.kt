@@ -121,11 +121,28 @@ class FftOceanSpectrum {
     var microTexturesDirty: Boolean = true
         private set
 
+    var tileL0: Float = L0
+        private set
+    var tileL1: Float = L1
+        private set
+    var tileL2: Float = L2
+        private set
+    var cascade0PeakK: Float = (2.0 * PI / L0).toFloat()
+        private set
+    var crossWindEnergyRatio: Float = 0f
+        private set
+
+    val packedHeightRe = FloatArray(GRID_SIZE)
+    val packedHeightIm = FloatArray(GRID_SIZE)
+
     private var lastWindSpeed = -1f
     private var lastWindDir = -999f
     private var lastWaveHeight = -1f
+    private var lastPeakWavelength = -1f
+    private var lastCrossWind = -1f
     private var lastMicroWindDir = -999f
     private var lastMicroWindSpeed = -1f
+    private var lastMicroCross = -1f
 
     init {
         for (i in 0 until N) {
@@ -156,30 +173,40 @@ class FftOceanSpectrum {
         val windDirRad = Math.toRadians(params.windDirectionDeg.toDouble()).toFloat()
         val waveHeight = params.waveHeight.coerceIn(0.10f, 2.5f)
         val chop = params.choppiness.coerceIn(0.05f, 1.35f)
+        val peakWavelength = params.peakWavelengthM.coerceIn(8f, 180f)
+        val crossWind = params.crossWind.coerceIn(0f, 1f)
+        val kp = (2.0 * PI / peakWavelength).toFloat()
 
         val spectrumChanged =
             kotlin.math.abs(windSpeed - lastWindSpeed) > 0.08f ||
                 kotlin.math.abs(windDirRad - lastWindDir) > 0.015f ||
-                kotlin.math.abs(waveHeight - lastWaveHeight) > 0.015f
+                kotlin.math.abs(waveHeight - lastWaveHeight) > 0.015f ||
+                kotlin.math.abs(peakWavelength - lastPeakWavelength) > 0.4f ||
+                kotlin.math.abs(crossWind - lastCrossWind) > 0.02f
 
         if (spectrumChanged) {
             lastWindSpeed = windSpeed
             lastWindDir = windDirRad
             lastWaveHeight = waveHeight
+            lastPeakWavelength = peakWavelength
+            lastCrossWind = crossWind
 
-            // Clean band-pass spectral cutoffs prevent cascade overlap and vertex Nyquist aliasing:
-            // Cascade 0 (48m tile): k in [0.12 .. 1.05] rad/m (wavelengths 48m down to 6.0m)
+            tileL0 = (peakWavelength * 2.2f).coerceIn(24f, 220f)
+            tileL1 = (tileL0 / 3.5f).coerceIn(8f, 64f)
+            rebuildKAxis()
+
+            // Cascade 0 is centered on the requested peak. Cascade 1 sits just above it.
             buildBaseSpectrum(
                 h0Re = h0Re0, h0Im = h0Im0, omega = omega0,
                 gRe = gaussRe0, gIm = gaussIm0,
                 kAxis = kx0,
                 windSpeed = windSpeed, windDirRad = windDirRad,
                 ampScale = waveHeight * 0.56f,
-                kMin = 0.10f, kMax = 1.05f,
-                swellAlignment = 3.2f
+                kMin = kp * 0.28f, kMax = kp * 3.6f,
+                swellAlignment = 3.2f,
+                crossWind = crossWind,
+                trackPeak = true
             )
-            // Cascade 1 (13.7m tile): k in [0.95 .. 5.20] rad/m (wavelengths 6.6m down to 1.2m)
-            // Bounded storm scaling keeps big swells glossy & heavy instead of turning gravelly
             val chopWindScale = 0.68f + (min(windSpeed, 22f) / 26f)
             buildBaseSpectrum(
                 h0Re = h0Re1, h0Im = h0Im1, omega = omega1,
@@ -187,15 +214,17 @@ class FftOceanSpectrum {
                 kAxis = kx1,
                 windSpeed = windSpeed, windDirRad = windDirRad,
                 ampScale = min(waveHeight * 0.21f * chopWindScale, 0.44f),
-                kMin = 0.92f, kMax = 5.25f,
-                swellAlignment = 1.9f
+                kMin = kp * 2.2f, kMax = kp * 14f,
+                swellAlignment = 1.9f,
+                crossWind = crossWind,
+                trackPeak = false
             )
 
-            // Refresh 256x256 capillary normal maps only on noticeable wind shifts
             if (kotlin.math.abs(windDirRad - lastMicroWindDir) > 0.14f ||
-                kotlin.math.abs(windSpeed - lastMicroWindSpeed) > 3.5f
+                kotlin.math.abs(windSpeed - lastMicroWindSpeed) > 3.5f ||
+                kotlin.math.abs(crossWind - lastMicroCross) > 0.08f
             ) {
-                synthesizeCapillaryMaps256(windDirRad, windSpeed)
+                synthesizeCapillaryMaps256(windDirRad, windSpeed, crossWind)
             }
         }
 
@@ -208,6 +237,8 @@ class FftOceanSpectrum {
             bufRe[i] = htRe0[i] - htIm1[i]
             bufIm[i] = htIm0[i] + htRe1[i]
         }
+        System.arraycopy(bufRe, 0, packedHeightRe, 0, GRID_SIZE)
+        System.arraycopy(bufIm, 0, packedHeightIm, 0, GRID_SIZE)
         ifft2D64(bufRe, bufIm)
         System.arraycopy(bufRe, 0, height0, 0, GRID_SIZE)
         System.arraycopy(bufIm, 0, height1, 0, GRID_SIZE)
@@ -242,31 +273,32 @@ class FftOceanSpectrum {
         val stormNorm = 1f / (1f + max(0f, waveHeight - 1.05f) * 0.55f)
         computeJacobianFold(
             dxGrid = dispX0, dzGrid = dispZ0, heightGrid = height0,
-            tileL = L0, outFold = fold0,
-            jacobianCutoff = 0.72f, crestElevMin = waveHeight * 0.22f,
+            tileL = tileL0, outFold = fold0,
+            jacobianCutoff = 0.97f, crestElevMin = waveHeight * 0.22f,
             slopeNorm = stormNorm, gain = 1.15f
         )
         computeJacobianFold(
             dxGrid = dispX1, dzGrid = dispZ1, heightGrid = height1,
-            tileL = L1, outFold = fold1,
-            jacobianCutoff = 0.64f, crestElevMin = waveHeight * 0.08f,
+            tileL = tileL1, outFold = fold1,
+            jacobianCutoff = 0.94f, crestElevMin = waveHeight * 0.08f,
             slopeNorm = stormNorm, gain = 0.95f
         )
 
         // 8. Water Pro v4 Temporal Persistent Advected Foam (crest injection + downwind drift + 4.5s decay)
         val wx = cos(windDirRad)
         val wz = sin(windDirRad)
-        val advectSpeed = 0.36f + windSpeed * 0.032f
+        val advectSpeed = (0.36f + windSpeed * 0.032f) * params.foamWindwardStrength.coerceIn(0f, 1.5f)
         val safeDt = dt.coerceIn(0f, 0.05f)
+        val decayTau = params.foamDecayTime.coerceIn(0.4f, 12f)
         advectAndAccumulateFoam(
-            persistent = persistentFoam0, instantCrest = fold0, tileL = L0,
+            persistent = persistentFoam0, instantCrest = fold0, tileL = tileL0,
             velX = wx * advectSpeed, velZ = wz * advectSpeed,
-            dt = safeDt, decayTau = 4.6f
+            dt = safeDt, decayTau = decayTau
         )
         advectAndAccumulateFoam(
-            persistent = persistentFoam1, instantCrest = fold1, tileL = L1,
+            persistent = persistentFoam1, instantCrest = fold1, tileL = tileL1,
             velX = wx * (advectSpeed * 0.85f), velZ = wz * (advectSpeed * 0.85f),
-            dt = safeDt, decayTau = 3.2f
+            dt = safeDt, decayTau = decayTau * 0.7f
         )
 
         // 9. Pack direct RGBA8 GPU upload buffers
@@ -274,13 +306,48 @@ class FftOceanSpectrum {
     }
 
     /**
+     * Four-step inverse of horizontal chop so a world-space hull point
+     * samples the rest-pose cell that actually displaces to that point.
+     */
+    fun invertDisplacement(worldX: Float, worldZ: Float, dispScale: Float, out: FloatArray) {
+        var px = worldX
+        var pz = worldZ
+        val scale = dispScale.coerceIn(0f, 1.5f)
+        if (scale > 0.02f) {
+            for (iter in 0 until 4) {
+                val dx = sampleDisp(dispX0, px, pz, tileL0) * scale
+                val dz = sampleDisp(dispZ0, px, pz, tileL0) * scale
+                val nx = worldX - dx
+                val nz = worldZ - dz
+                val err = kotlin.math.abs(nx - px) + kotlin.math.abs(nz - pz)
+                px = nx
+                pz = nz
+                if (err < 0.02f) break
+            }
+        }
+        out[0] = px
+        out[1] = pz
+    }
+
+    fun sampleInstantFold(x: Float, z: Float): Float {
+        val f0 = sampleDisp(fold0, x, z, tileL0)
+        val f1 = sampleDisp(fold1, x, z, tileL1)
+        return max(f0, f1)
+    }
+
+    /**
      * Exact bilinear sample of the live FFT Cascade 0 + Cascade 1 ocean height, surface slope,
      * and Jacobian crest foam for 1:1 synchronized 6-DOF vessel & prop buoyancy.
+     * [dispScale] is the same shoal factor the vertex shader applies to Dx/Dz.
      */
-    fun sampleHeightSlopeFold(x: Float, z: Float, out: FloatArray) {
-        // Cascade 0 wrap-around bilinear lookup
-        val u0 = ((x / L0) % 1f + 1f) % 1f * N
-        val v0 = ((z / L0) % 1f + 1f) % 1f * N
+    fun sampleHeightSlopeFold(x: Float, z: Float, out: FloatArray, dispScale: Float = 1f) {
+        val rest = floatArrayOf(x, z)
+        invertDisplacement(x, z, dispScale, rest)
+        val px = rest[0]
+        val pz = rest[1]
+
+        val u0 = ((px / tileL0) % 1f + 1f) % 1f * N
+        val v0 = ((pz / tileL0) % 1f + 1f) % 1f * N
         val x0a = u0.toInt() and (N - 1)
         val z0a = v0.toInt() and (N - 1)
         val x0b = (x0a + 1) and (N - 1)
@@ -299,8 +366,8 @@ class FftOceanSpectrum {
         val f0 = bilerp(persistentFoam0, i00, i10, i01, i11, fx0, fz0)
 
         // Cascade 1 wrap-around bilinear lookup
-        val u1 = ((x / L1) % 1f + 1f) % 1f * N
-        val v1 = ((z / L1) % 1f + 1f) % 1f * N
+        val u1 = ((px / tileL1) % 1f + 1f) % 1f * N
+        val v1 = ((pz / tileL1) % 1f + 1f) % 1f * N
         val x1a = u1.toInt() and (N - 1)
         val z1a = v1.toInt() and (N - 1)
         val x1b = (x1a + 1) and (N - 1)
@@ -324,6 +391,33 @@ class FftOceanSpectrum {
         out[3] = max(f0, f1)
     }
 
+    /** Test hook. Same unnormalized IFFT the renderer uses. */
+    fun ifft64ForTest(re: FloatArray, im: FloatArray) {
+        ifft2D64(re, im)
+    }
+
+    private fun rebuildKAxis() {
+        for (i in 0 until N) {
+            val signed = if (i < N / 2) i else i - N
+            kx0[i] = (2.0 * PI * signed / tileL0).toFloat()
+            kx1[i] = (2.0 * PI * signed / tileL1).toFloat()
+        }
+    }
+
+    private fun kpFallback(kMin: Float, kMax: Float): Double = ((kMin + kMax) * 0.5f).toDouble()
+
+    private fun sampleDisp(grid: FloatArray, x: Float, z: Float, tileL: Float): Float {
+        val u = ((x / tileL) % 1f + 1f) % 1f * N
+        val v = ((z / tileL) % 1f + 1f) % 1f * N
+        val x0 = u.toInt() and (N - 1)
+        val z0 = v.toInt() and (N - 1)
+        val x1 = (x0 + 1) and (N - 1)
+        val z1 = (z0 + 1) and (N - 1)
+        val fx = u - x0
+        val fz = v - z0
+        return bilerp(grid, z0 * N + x0, z0 * N + x1, z1 * N + x0, z1 * N + x1, fx, fz)
+    }
+
     private fun bilerp(arr: FloatArray, i00: Int, i10: Int, i01: Int, i11: Int, fx: Float, fz: Float): Float {
         val top = arr[i00] + (arr[i10] - arr[i00]) * fx
         val bot = arr[i01] + (arr[i11] - arr[i01]) * fx
@@ -342,10 +436,14 @@ class FftOceanSpectrum {
         ampScale: Float,
         kMin: Float,
         kMax: Float,
-        swellAlignment: Float
+        swellAlignment: Float,
+        crossWind: Float,
+        trackPeak: Boolean
     ) {
         val wx = cos(windDirRad)
         val wz = sin(windDirRad)
+        val crossWx = -wz
+        val crossWz = wx
         val fetchMeters = 65_000f + windSpeed * 2_200f
         // JONSWAP (Hasselmann 1973) peak angular frequency omega_p
         val omegaP = (22.0 * Math.pow((GRAVITY * GRAVITY / (windSpeed * fetchMeters)).toDouble(), 1.0 / 3.0)).toFloat()
@@ -354,6 +452,10 @@ class FftOceanSpectrum {
         val dampL = 0.09f
 
         var rawEnergySum = 0.0
+        var alongEnergy = 0.0
+        var crossEnergy = 0.0
+        var peakMag = 0.0
+        var peakK = kpFallback(kMin, kMax)
         for (iz in 0 until N) {
             val kz = kAxis[iz]
             val row = iz * N
@@ -382,13 +484,19 @@ class FftOceanSpectrum {
                 }
 
                 val kDotW = (kx * wx + kz * wz) / k
-                // Hasselmann directional wind spreading (cohesive swell trains + natural cross-sea)
+                val kDotC = (kx * crossWx + kz * crossWz) / k
                 val dirWeight = if (kDotW > 0f) {
                     val p = Math.pow(kDotW.toDouble(), swellAlignment.toDouble()).toFloat()
                     0.14f + 0.86f * p
                 } else {
                     0.07f * (kDotW * kDotW)
                 }
+                val crossWeight = if (kDotC > 0f) {
+                    crossWind * Math.pow(kDotC.toDouble(), (swellAlignment * 0.65f).toDouble()).toFloat()
+                } else {
+                    0f
+                }
+                val spread = (dirWeight + crossWeight).coerceAtMost(1.45f)
 
                 // True JONSWAP peak-enhanced Pierson-Moskowitz spectral density
                 val ratio = omegaP / max(w, 0.05f)
@@ -401,12 +509,19 @@ class FftOceanSpectrum {
 
                 // Jacobian transform from frequency S(w) to 2D wave-vector S(k): d(omega)/dk / k
                 val dwDkOverK = (GRAVITY / (2f * w)) / max(k, 1e-4f)
-                val jonswap = pm * peakEnhancement * dwDkOverK * exp(-k2 * dampL * dampL) * dirWeight * band
+                val jonswap = pm * peakEnhancement * dwDkOverK * exp(-k2 * dampL * dampL) * spread * band
 
                 val mag = sqrt(max(jonswap, 0f)) * 0.70710678f
                 h0Re[idx] = gRe[idx] * mag
                 h0Im[idx] = gIm[idx] * mag
-                rawEnergySum += (h0Re[idx] * h0Re[idx] + h0Im[idx] * h0Im[idx]).toDouble()
+                val power = (h0Re[idx] * h0Re[idx] + h0Im[idx] * h0Im[idx]).toDouble()
+                rawEnergySum += power
+                if (trackPeak && power > peakMag) {
+                    peakMag = power
+                    peakK = k.toDouble()
+                }
+                if (kDotW > 0.75f) alongEnergy += power
+                if (kotlin.math.abs(kDotC) > 0.75f) crossEnergy += power
             }
         }
 
@@ -416,6 +531,10 @@ class FftOceanSpectrum {
         for (i in 0 until GRID_SIZE) {
             h0Re[i] *= norm
             h0Im[i] *= norm
+        }
+        if (trackPeak) {
+            cascade0PeakK = peakK.toFloat()
+            crossWindEnergyRatio = (crossEnergy / (alongEnergy + 1e-8)).toFloat()
         }
     }
 
@@ -646,12 +765,14 @@ class FftOceanSpectrum {
      * slope + micro-ridge FFT maps. Uploaded with hardware mipmaps for razor-sharp Water Pro
      * liquid reflections from 1cm up close all the way to the distant horizon.
      */
-    private fun synthesizeCapillaryMaps256(windDirRad: Float, windSpeed: Float) {
+    private fun synthesizeCapillaryMaps256(windDirRad: Float, windSpeed: Float, crossWind: Float = 0.15f) {
         lastMicroWindDir = windDirRad
         lastMicroWindSpeed = windSpeed
+        lastMicroCross = crossWind
 
-        val wx = cos(windDirRad)
-        val wz = sin(windDirRad)
+        val along = 1f - 0.45f * crossWind.coerceIn(0f, 1f)
+        val wx = cos(windDirRad) * along + (-sin(windDirRad)) * crossWind
+        val wz = sin(windDirRad) * along + cos(windDirRad) * crossWind
         val re = FloatArray(MICRO_SIZE)
         val im = FloatArray(MICRO_SIZE)
         val kAxis = FloatArray(MICRO_N) { idx ->

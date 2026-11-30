@@ -1,6 +1,10 @@
 package com.example
 
+import com.example.engine.gl.ButterflySchedule
+import com.example.engine.gl.ClipmapBuilder
+import com.example.engine.gl.GpuButterflyFft
 import com.example.engine.gl.ShaderLibrary
+import com.example.engine.model.JerlovType
 import com.example.engine.model.PropKind
 import com.example.engine.model.QualityTier
 import com.example.engine.model.SimulationMode
@@ -8,12 +12,16 @@ import com.example.engine.model.SimulationParams
 import com.example.engine.model.SimulationPreset
 import com.example.engine.physics.AdaptiveFrameGovernor
 import com.example.engine.physics.BuoyancySolver
+import com.example.engine.physics.DispersiveWakeField
+import com.example.engine.physics.FftOceanSpectrum
 import com.example.engine.physics.PbfFluidSolver
 import com.example.engine.physics.WaterSurfaceField
+import com.example.engine.physics.WorldFoamField
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import kotlin.math.abs
 
 class ExampleUnitTest {
 
@@ -232,12 +240,113 @@ class ExampleUnitTest {
 
     @Test
     fun allGlslShaders_declareMatchingHighpFloatAndIntPrecision() {
-        val shaders = ShaderLibrary.allShaderSources()
+        val shaders = ShaderLibrary.allShaderSources() + GpuButterflyFft.shaderSources()
         assertTrue("Expected at least 26 GLSL shaders (core + spray billboard + bloom/post/SSFR)", shaders.size >= 26)
         for ((name, src) in shaders) {
             assertTrue("$name must start with #version 300 es", src.startsWith("#version 300 es"))
             assertTrue("$name must declare precision highp float;", src.contains("precision highp float;"))
             assertTrue("$name must declare precision highp int;", src.contains("precision highp int;"))
         }
+    }
+
+    @Test
+    fun spectrum_peakWavelengthAndCrossWindFollowPreset() {
+        val ocean = FftOceanSpectrum()
+        ocean.step(1.2f, SimulationParams.forPreset(SimulationPreset.OPEN_OCEAN))
+        val expectedK = (2.0 * Math.PI / 70.0).toFloat()
+        val ratio = ocean.cascade0PeakK / expectedK
+        assertTrue("cascade0 peak k ${ocean.cascade0PeakK} should sit near 2π/70 ($expectedK)", ratio in 0.55f..1.7f)
+
+        val cove = FftOceanSpectrum()
+        cove.step(1.2f, SimulationParams.forPreset(SimulationPreset.TROPICAL_COVE))
+        val storm = FftOceanSpectrum()
+        storm.step(1.2f, SimulationParams.forPreset(SimulationPreset.ATLANTIC_STORM))
+        assertTrue(
+            "storm cross-wind energy ${storm.crossWindEnergyRatio} should exceed cove ${cove.crossWindEnergyRatio}",
+            storm.crossWindEnergyRatio > cove.crossWindEnergyRatio
+        )
+    }
+
+    @Test
+    fun invertDisplacement_recoversRestPoseFromUniformChop() {
+        val fft = FftOceanSpectrum()
+        fft.dispX0.fill(1.5f)
+        fft.dispZ0.fill(0f)
+        val out = FloatArray(2)
+        fft.invertDisplacement(4f, -2f, 1f, out)
+        assertEquals(2.5f, out[0], 1e-3f)
+        assertEquals(-2f, out[1], 1e-3f)
+    }
+
+    @Test
+    fun worldFoam_decaysWhenCrestsAreQuiet() {
+        val foam = WorldFoamField(resolution = 32, worldSize = 32f)
+        val params = SimulationParams(foamDecayTime = 1f, foamCrestStrength = 0f)
+        foam.step(0f, 0f, 0f, 0f, 0f, params) { _, _ -> 0f }
+        val x = foam.originX + 4.5f * foam.texel
+        val z = foam.originZ + 4.5f * foam.texel
+        foam.seed(x, z, 1f)
+        assertEquals(1f, foam.valueAt(4, 4), 1e-4f)
+        repeat(6) { foam.step(0.05f, 0f, 0f, 0f, 0f, params) { _, _ -> 0f } }
+        assertTrue("foam should decay, got ${foam.valueAt(4, 4)}", foam.valueAt(4, 4) < 0.8f)
+    }
+
+    @Test
+    fun dispersiveWake_spreadsThenFrictionDamps() {
+        val wake = DispersiveWakeField(resolution = 32, worldSize = 32f)
+        wake.recenter(0f, 0f)
+        val cx = wake.originX + 16f * wake.texel
+        val cz = wake.originZ + 16f * wake.texel
+        wake.stamp(cx, cz, 0.25f)
+        val stamped = wake.heightAt(16, 16)
+        assertTrue("stamp should raise the center", stamped > 0.05f)
+        wake.step(0.016f)
+        val neighbor = wake.heightAt(17, 16)
+        assertTrue("one step should move energy onto a neighbor, got $neighbor", neighbor > 0f)
+        repeat(40) { wake.step(0.016f) }
+        assertTrue(
+            "friction should pull the crest down (${wake.heightAt(16, 16)} vs $stamped)",
+            abs(wake.heightAt(16, 16)) < stamped * 0.85f
+        )
+    }
+
+    @Test
+    fun clipmap_outerSkirtMorphsOntoNextRing() {
+        val geo = ClipmapBuilder.build(rings = 5, segments = 24, baseSpacing = 2.2f)
+        for (r in 0 until geo.rings - 1) {
+            val skirt = geo.ringVertices[r].filter { it.morph > 0.99f }
+            assertTrue("ring $r should have a morphed skirt", skirt.isNotEmpty())
+            val next = geo.ringVertices[r + 1]
+            for (v in skirt) {
+                val hit = next.any { abs(it.x - v.morphedX) < 1e-3f && abs(it.z - v.morphedZ) < 1e-3f }
+                assertTrue("morphed ring $r vertex (${v.morphedX}, ${v.morphedZ}) missed ring ${r + 1}", hit)
+            }
+        }
+    }
+
+    @Test
+    fun jerlovTypeI_killsRedBeforeBlue() {
+        val t = JerlovType.I.transmittance(4f)
+        assertTrue("red ${t[0]} should die before blue ${t[2]}", t[0] < t[2])
+        assertTrue(t[0] > 0f && t[2] < 1f)
+    }
+
+    @Test
+    fun butterflySchedule_matchesEngineIfft() {
+        val n = 64
+        val reA = FloatArray(n * n)
+        val imA = FloatArray(n * n)
+        reA[3 * n + 5] = 1f
+        imA[7 * n + 2] = 0.5f
+        reA[40 * n + 12] = -0.25f
+        val reB = reA.copyOf()
+        val imB = imA.copyOf()
+        FftOceanSpectrum().ifft64ForTest(reA, imA)
+        ButterflySchedule.ifft2D(reB, imB, n)
+        var maxDelta = 0f
+        for (i in reA.indices) {
+            maxDelta = maxOf(maxDelta, abs(reA[i] - reB[i]), abs(imA[i] - imB[i]))
+        }
+        assertTrue("IFFT schedules diverged by $maxDelta", maxDelta < 1e-3f)
     }
 }

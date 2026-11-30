@@ -553,15 +553,20 @@ object ShaderLibrary {
     val WATER_VERT = """#version 300 es
         precision highp float;
         precision highp int;
-        layout(location = 0) in vec2 aGridPos;
+        layout(location = 0) in vec4 aClip;
+        layout(location = 1) in float aMorph;
 
         uniform mat4 uViewProj;
         uniform mat4 uReflViewProj;
         uniform float uTime;
         uniform int uMode;
-        uniform vec3 uTileLengths; // (L0=48.0, L1=13.7, L2=3.1)
+        uniform vec3 uTileLengths; // (L0, L1, L2) in meters
+        uniform vec2 uClipOrigin;
+        uniform vec2 uFarFade;
         uniform sampler2D uDispTex0; // RGBA: Dx, H, Dz, Fold (Cascade 0)
         uniform sampler2D uNormTex1; // RGBA: Sx, Sz, Fold, H (Cascade 1)
+        uniform sampler2D uGpuHeightTex; // RGBA16F: R cascade0 height, G cascade1 height
+        uniform int uUseGpuHeight;
 
         out vec3 vWorldPos;
         out vec2 vBaseXZ;
@@ -575,15 +580,16 @@ object ShaderLibrary {
         $GLSL_NOISE_COMMON
 
         void main() {
-            vec2 baseXZ = aGridPos;
+            vec2 local = mix(aClip.xy, aClip.zw, clamp(aMorph, 0.0, 1.0));
+            vec2 baseXZ = local + uClipOrigin;
             float seabed = getSeabedHeight(baseXZ, uMode);
             float stillDepth = max(0.0, -seabed);
 
             // Smooth coastal shoaling dampens open-sea swells cleanly toward the beach
             float shoalAtten = (uMode == 1) ? (0.08 + 0.92 * smoothstep(0.0, 2.8, stillDepth)) : 1.0;
             float radialDist = length(baseXZ);
-            float farFade = 1.0 - smoothstep(64.0, 152.0, radialDist);
-            float nearMidFade = 1.0 - smoothstep(14.0, 44.0, radialDist);
+            float farFade = 1.0 - smoothstep(uFarFade.x, max(uFarFade.y, uFarFade.x + 1.0), length(local));
+            float nearMidFade = 1.0 - smoothstep(14.0, 44.0, length(local));
 
             // Cascade 0 smooth rolling ocean swell displacement (wavelengths 48m..6m)
             vec2 uv0 = baseXZ / uTileLengths.x;
@@ -592,10 +598,13 @@ object ShaderLibrary {
             float h0 = (d0.g * 2.0 - 1.0) * 3.2;
             float dz0 = (d0.b * 2.0 - 1.0) * 3.2;
 
-            // Gentle near-field Cascade 1 vertical wave lift (band-limited, never aliases foreground mesh)
             vec2 uv1 = baseXZ / uTileLengths.y;
             float h1Raw = (textureLod(uNormTex1, uv1, 0.0).a * 2.0 - 1.0) * 1.4;
             float h1 = h1Raw * nearMidFade * shoalAtten * 0.42;
+            if (uUseGpuHeight == 1) {
+                h0 = textureLod(uGpuHeightTex, uv0, 0.0).r;
+                h1 = textureLod(uGpuHeightTex, uv1, 0.0).g * nearMidFade * shoalAtten * 0.42;
+            }
 
             // Subtract Tessendorf horizontal chop so wave crests pinch smoothly & troughs broaden
             float swellScale = shoalAtten * farFade;
@@ -673,6 +682,17 @@ object ShaderLibrary {
         uniform vec4 uRipples[24];
         uniform vec4 uWakePoints[32];
         uniform vec4 uWakeDirs[32];
+        uniform sampler2D uFoamTex;
+        uniform sampler2D uWakeTex;
+        uniform vec2 uFoamOrigin;
+        uniform vec2 uWakeOrigin;
+        uniform float uFoamWorldSize;
+        uniform float uWakeWorldSize;
+        uniform int uUseWorldFields;
+        uniform int uColorMode;
+        uniform vec3 uJerlovAbsorb;
+        uniform int uSsrSteps;
+        uniform mat4 uViewProj;
 
         uniform sampler2D uNormTex0;  // 64x64 mipmapped Cascade 0 slopes + temporal persistent foam
         uniform sampler2D uNormTex1;  // 64x64 mipmapped Cascade 1 mid-chop slopes + temporal foam
@@ -789,7 +809,18 @@ object ShaderLibrary {
             vec2 wakeSlope = vec2(0.0);
             float propWashFoam = 0.0;
             float kelvinCrestFoam = 0.0;
-            if (camDist < 85.0) {
+            if (uUseWorldFields == 1) {
+                vec2 wakeUv = (vWorldPos.xz - uWakeOrigin) / max(uWakeWorldSize, 1.0);
+                if (wakeUv.x > 0.02 && wakeUv.x < 0.98 && wakeUv.y > 0.02 && wakeUv.y < 0.98) {
+                    float texel = 1.0 / 96.0;
+                    float hC = (texture(uWakeTex, wakeUv).r - 0.5) * 0.70;
+                    float hX = (texture(uWakeTex, wakeUv + vec2(texel, 0.0)).r - 0.5) * 0.70;
+                    float hZ = (texture(uWakeTex, wakeUv + vec2(0.0, texel)).r - 0.5) * 0.70;
+                    wakeSlope += vec2(hX - hC, hZ - hC) * 22.0;
+                    kelvinCrestFoam = max(kelvinCrestFoam, max(hC, 0.0) * 3.2);
+                    propWashFoam = max(propWashFoam, max(hC, 0.0) * 2.2);
+                }
+            } else if (camDist < 85.0) {
                 for (int i = 0; i < 32; i++) {
                     vec4 wp = uWakePoints[i];
                     float age = uTime - wp.z;
@@ -937,8 +968,10 @@ object ShaderLibrary {
                 vec3 refrDisplay = texture(uSceneColorTex, refrUv).rgb;
                 vec3 refrLinear = pow(max(refrDisplay, vec3(0.0001)), vec3(2.2));
 
-                // Physical RGB Beer-Lambert transmittance (red absorbs first, green mid, blue deepest)
-                vec3 absorptionCoeff = vec3(0.46, 0.14, 0.055) / clarity;
+                // Physical RGB Beer-Lambert. Jerlov types replace the artist clarity curve.
+                vec3 absorptionCoeff = (uColorMode == 1)
+                    ? uJerlovAbsorb
+                    : (vec3(0.46, 0.14, 0.055) / clarity);
                 vec3 transmittance = exp(-refrWaterDist * absorptionCoeff);
                 float deepTurbidity = exp(-refrWaterDist * ((uMode == 0 ? 0.38 : 0.11) / clarity));
 
@@ -947,9 +980,39 @@ object ShaderLibrary {
                 waterScatter *= (0.68 + 0.44 * NdotL);
 
                 waterBody = mix(waterScatter, refrLinear * (0.94 + 0.12 * NdotL), transmittance * deepTurbidity);
+
+                // Half-resolution-equivalent SSR: fixed step count, sky on a miss, off when uSsrSteps is 0.
+                if (uSsrSteps > 0) {
+                    vec3 rd = normalize(R);
+                    vec3 marchPos = vWorldPos + rd * 0.6;
+                    float stepLen = 0.85;
+                    for (int s = 0; s < 24; s++) {
+                        if (s >= uSsrSteps) break;
+                        marchPos += rd * stepLen;
+                        stepLen *= 1.15;
+                        vec4 clip = uViewProj * vec4(marchPos, 1.0);
+                        if (clip.w <= 0.05) break;
+                        vec2 suv = clip.xy / clip.w * 0.5 + 0.5;
+                        if (suv.x < 0.0 || suv.x > 1.0 || suv.y < 0.0 || suv.y > 1.0) break;
+                        float sceneZ = linearizeDepth(texture(uSceneDepthTex, suv).r, uNearFar.x, uNearFar.y);
+                        float rayZ = linearizeDepth(clip.z / clip.w, uNearFar.x, uNearFar.y);
+                        float gap = rayZ - sceneZ;
+                        if (sceneZ > waterLinearZ + 0.15 && gap > 0.0 && gap < stepLen * 1.8) {
+                            vec3 hit = texture(uSceneColorTex, suv).rgb;
+                            float fade = 1.0 - float(s) / float(max(uSsrSteps, 1));
+                            float roughFade = 1.0 - smoothstep(50.0, 200.0, camDist);
+                            finalReflection = mix(finalReflection, hit, clamp(fade * roughFade, 0.0, 0.72));
+                            break;
+                        }
+                    }
+                }
             } else {
                 float absorb = exp(-safeDepth * (0.34 / clarity));
                 waterBody = mix(deepScatter, shallowScatter, clamp(absorb, 0.0, 1.0));
+                if (uColorMode == 1) {
+                    float path = safeDepth / max(dot(V, vec3(0.0, 1.0, 0.0)), 0.22);
+                    waterBody *= exp(-uJerlovAbsorb * path);
+                }
                 waterBody *= (0.68 + 0.44 * NdotL);
                 if (uMode == 1 && safeDepth < 6.5) {
                     float cShimmer = causticPattern(vWorldPos.xz * 0.58 + N.xz * 0.42, uTime);
@@ -995,10 +1058,20 @@ object ShaderLibrary {
             // Breaking crest whitecaps + wispy trailing lace
             float temporalFold = max(fold0 * 0.94, fold1 * 0.86);
             float crestSignal = temporalFold + max(vWaveElev - 0.38, 0.0) * 0.055;
-            float foamCore = smoothstep(uFoamThreshold + 0.12, uFoamThreshold + 0.42, crestSignal + (lace - 0.52) * 0.24);
-            float foamTrail = smoothstep(uFoamThreshold - 0.05, uFoamThreshold + 0.26, crestSignal * 0.88 + (combinedLace - 0.46) * 0.32)
-                * smoothstep(0.36, 0.70, combinedLace) * 0.58;
-            float crestFoam = clamp(max(foamCore, foamTrail), 0.0, 1.0);
+            float crestFoam;
+            if (uUseWorldFields == 1) {
+                vec2 foamUv = (vWorldPos.xz - uFoamOrigin) / max(uFoamWorldSize, 1.0);
+                float worldFoam = 0.0;
+                if (foamUv.x > 0.0 && foamUv.x < 1.0 && foamUv.y > 0.0 && foamUv.y < 1.0) {
+                    worldFoam = texture(uFoamTex, foamUv).r;
+                }
+                crestFoam = clamp(worldFoam * (0.42 + 0.58 * combinedLace), 0.0, 1.0);
+            } else {
+                float foamCore = smoothstep(uFoamThreshold + 0.12, uFoamThreshold + 0.42, crestSignal + (lace - 0.52) * 0.24);
+                float foamTrail = smoothstep(uFoamThreshold - 0.05, uFoamThreshold + 0.26, crestSignal * 0.88 + (combinedLace - 0.46) * 0.32)
+                    * smoothstep(0.36, 0.70, combinedLace) * 0.58;
+                crestFoam = clamp(max(foamCore, foamTrail), 0.0, 1.0);
+            }
 
             // Drifting Kelvin V-wake & interactive ripple lace
             float propLace = smoothstep(0.22, 0.62, propWashFoam * (0.48 + lace * 1.18)) * 0.94;

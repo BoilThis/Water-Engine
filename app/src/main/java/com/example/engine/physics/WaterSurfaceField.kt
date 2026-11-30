@@ -34,6 +34,8 @@ class WaterSurfaceField {
     }
 
     val fftSpectrum = FftOceanSpectrum()
+    val foamField = WorldFoamField()
+    val wakeField = DispersiveWakeField()
 
     // 24-slot ring buffer of touch, rain & splashdown ripples: vec4(x, z, startTime, amplitude)
     private val ripples = Array(MAX_RIPPLES) { RippleEvent() }
@@ -105,6 +107,8 @@ class WaterSurfaceField {
             ripples[i].amplitude = 0f
         }
         fftSpectrum.resetTemporalFoam()
+        foamField.clear()
+        wakeField.clear()
         clearWakeTrail()
         syncRippleUniforms()
     }
@@ -126,6 +130,27 @@ class WaterSurfaceField {
             rippleUniforms[idx + 2] = r.startTime
             rippleUniforms[idx + 3] = r.amplitude
         }
+    }
+
+    fun stampWake(x: Float, z: Float, vx: Float, vz: Float) {
+        val speed = sqrt(vx * vx + vz * vz)
+        if (speed < 0.35f) return
+        val inv = 1f / speed
+        val amp = (0.045f * speed).coerceAtMost(0.22f)
+        wakeField.stamp(x + vx * inv * 1.8f, z + vz * inv * 1.8f, amp)
+        wakeField.stamp(x - vx * inv * 1.5f, z - vz * inv * 1.5f, amp * 0.65f)
+    }
+
+    fun stepSurfaceFields(dt: Float, camX: Float, camZ: Float, params: SimulationParams) {
+        val windRad = Math.toRadians(params.windDirectionDeg.toDouble()).toFloat()
+        val windScale = params.windSpeed * params.foamWindwardStrength.coerceIn(0f, 1.5f) * 0.12f
+        val wx = cos(windRad) * windScale
+        val wz = sin(windRad) * windScale
+        foamField.step(dt, camX, camZ, wx, wz, params) { x, z ->
+            fftSpectrum.sampleInstantFold(x, z)
+        }
+        wakeField.recenter(camX, camZ)
+        wakeField.step(dt)
     }
 
     fun syncWakeUniforms() {
@@ -207,7 +232,7 @@ class WaterSurfaceField {
             1.0f
         }
 
-        fftSpectrum.sampleHeightSlopeFold(x, z, scratchSample)
+        fftSpectrum.sampleHeightSlopeFold(x, z, scratchSample, shoalAtten)
         val dispY = scratchSample[0] * shoalAtten
         val sx = scratchSample[1] * shoalAtten
         val sz = scratchSample[2] * shoalAtten

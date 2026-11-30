@@ -46,6 +46,11 @@ object MeshBuilder {
         return uploadPos2Mesh(verts, indices)
     }
 
+    fun createClipmapWater(rings: Int): Pair<GlMesh, Float> {
+        val geo = ClipmapBuilder.build(rings = rings)
+        return uploadClipMesh(geo.vertices, geo.indices) to geo.outerExtent
+    }
+
     /**
      * Adaptive circular radial water mesh concentrating vertex density near the viewer/lagoon
      * while reaching 168m out to the circular horizon with zero straight corners.
@@ -648,6 +653,27 @@ object MeshBuilder {
             }
         }
         return indices
+    }
+
+    private fun uploadClipMesh(verts: FloatArray, indices: IntArray): GlMesh {
+        val vaos = IntArray(1)
+        val bufs = IntArray(2)
+        GLES30.glGenVertexArrays(1, vaos, 0)
+        GLES30.glGenBuffers(2, bufs, 0)
+
+        GLES30.glBindVertexArray(vaos[0])
+        GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, bufs[0])
+        GLES30.glBufferData(GLES30.GL_ARRAY_BUFFER, verts.size * 4, toFloatBuffer(verts), GLES30.GL_STATIC_DRAW)
+        GLES30.glEnableVertexAttribArray(0)
+        GLES30.glVertexAttribPointer(0, 4, GLES30.GL_FLOAT, false, 20, 0)
+        GLES30.glEnableVertexAttribArray(1)
+        GLES30.glVertexAttribPointer(1, 1, GLES30.GL_FLOAT, false, 20, 16)
+
+        GLES30.glBindBuffer(GLES30.GL_ELEMENT_ARRAY_BUFFER, bufs[1])
+        GLES30.glBufferData(GLES30.GL_ELEMENT_ARRAY_BUFFER, indices.size * 4, toIntBuffer(indices), GLES30.GL_STATIC_DRAW)
+
+        GLES30.glBindVertexArray(0)
+        return GlMesh(vaos[0], bufs[0], bufs[1], indices.size)
     }
 
     private fun uploadPos2Mesh(verts: FloatArray, indices: IntArray): GlMesh {

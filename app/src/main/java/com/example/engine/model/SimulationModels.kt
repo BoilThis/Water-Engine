@@ -79,8 +79,10 @@ data class SimulationParams(
     // Wave & Wind
     val windSpeed: Float = 8.5f,            // 1..30 m/s
     val windDirectionDeg: Float = 215f,     // 0..360 deg (toward shore in Coastal)
-    val waveHeight: Float = 0.72f,          // 0.1..2.4 m
+    val waveHeight: Float = 0.72f,          // 0.1..2.4 m significant-height multiplier
     val choppiness: Float = 0.62f,          // 0.0..1.35
+    val peakWavelengthM: Float = 42f,       // dominant wavelength, meters
+    val crossWind: Float = 0.16f,           // 0..1 secondary lobe 90 degrees off the wind
     val timeScale: Float = 1.0f,
     // Optics & Lighting
     val sunElevationDeg: Float = 38f,       // 6..80 deg
@@ -88,12 +90,17 @@ data class SimulationParams(
     val cloudCoverage: Float = 0.44f,       // 0.0..1.0
     val fresnelStrength: Float = 0.94f,     // 0.2..1.5
     val foamThreshold: Float = 0.48f,       // 0.15..0.95
+    val foamCrestStrength: Float = 0.90f,
+    val foamWindwardStrength: Float = 0.70f,
+    val foamDecayTime: Float = 4.6f,        // seconds
     val surfaceDetail: Float = 0.62f,       // 0.0..1.0 (smooth glass -> crisp wind micro-facets)
     val subsurfaceIntensity: Float = 1.02f, // 0.0..1.6
     val causticIntensity: Float = 1.25f,    // 0.0..1.8
     val waterClarity: Float = 0.86f,        // 0.15..1.0
     val godRaysIntensity: Float = 1.05f,    // 0.0..1.5
-    // Weather & Vessels
+    val colorMode: WaterColorMode = WaterColorMode.ARTIST,
+    val jerlov: JerlovType = JerlovType.IB,
+    val ssrEnabled: Boolean = true,
     val rainEnabled: Boolean = false,
     val rainIntensity: Float = 0.65f,
     val sprayEnabled: Boolean = true,
@@ -121,6 +128,10 @@ data class SimulationParams(
                 windDirectionDeg = 215f,
                 waveHeight = 0.72f,
                 choppiness = 0.65f,
+                peakWavelengthM = 28f,
+                crossWind = 0.08f,
+                colorMode = WaterColorMode.ARTIST,
+                jerlov = JerlovType.IA,
                 sunElevationDeg = 34f,
                 sunAzimuthDeg = 200f,
                 cloudCoverage = 0.48f,
@@ -147,6 +158,10 @@ data class SimulationParams(
                 windDirectionDeg = 212f,
                 waveHeight = 0.88f,
                 choppiness = 0.72f,
+                peakWavelengthM = 36f,
+                crossWind = 0.12f,
+                colorMode = WaterColorMode.ARTIST,
+                jerlov = JerlovType.IB,
                 sunElevationDeg = 9.5f,
                 sunAzimuthDeg = 192f,
                 cloudCoverage = 0.46f,
@@ -173,6 +188,10 @@ data class SimulationParams(
                 windDirectionDeg = 135f,
                 waveHeight = 1.15f,
                 choppiness = 0.84f,
+                peakWavelengthM = 70f,
+                crossWind = 0.22f,
+                colorMode = WaterColorMode.JERLOV,
+                jerlov = JerlovType.II,
                 sunElevationDeg = 26f,
                 sunAzimuthDeg = 200f,
                 cloudCoverage = 0.52f,
@@ -199,6 +218,10 @@ data class SimulationParams(
                 windDirectionDeg = 160f,
                 waveHeight = 2.00f,
                 choppiness = 0.98f,
+                peakWavelengthM = 130f,
+                crossWind = 0.48f,
+                colorMode = WaterColorMode.JERLOV,
+                jerlov = JerlovType.III,
                 sunElevationDeg = 14f,
                 sunAzimuthDeg = 195f,
                 cloudCoverage = 0.86f,

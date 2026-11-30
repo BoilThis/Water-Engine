@@ -49,6 +49,11 @@
     <string name="label_wind_dir">Wind Direction</string>
     <string name="label_wave_height">Wave Height</string>
     <string name="label_choppiness">Choppiness</string>
+    <string name="label_peak_wavelength">Peak Wavelength</string>
+    <string name="label_cross_wind">Cross-Wind Chop</string>
+    <string name="label_foam_decay">Foam Lifetime</string>
+    <string name="label_jerlov">Jerlov Water Color</string>
+    <string name="label_ssr">Screen Reflections</string>
     <string name="label_sun_elevation">Sun Elevation</string>
     <string name="label_cloud_coverage">Cloud Cover</string>
     <string name="label_fresnel">Fresnel Reflection</string>
