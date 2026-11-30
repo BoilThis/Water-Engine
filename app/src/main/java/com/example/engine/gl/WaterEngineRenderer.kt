@@ -315,7 +315,7 @@ class WaterEngineRenderer(
                 buoyancy.step(scaledDt, simTime, params, waterSurface)
                 waterSurface.wakeField.recenter(camX, camZ)
                 for (body in buoyancy.bodies) {
-                    waterSurface.stampWake(body.x, body.z, body.vx, body.vz, scaledDt)
+                    waterSurface.stampWake(body.x, body.z, body.vx, body.vz, body.yaw, scaledDt)
                 }
                 waterSurface.stepWakeDrift(scaledDt, params)
                 stepCoastalRockSplashes(scaledDt, params)

@@ -132,17 +132,19 @@ class WaterSurfaceField {
         }
     }
 
-    fun stampWake(x: Float, z: Float, vx: Float, vz: Float, dt: Float) {
+    fun stampWake(x: Float, z: Float, vx: Float, vz: Float, yaw: Float, dt: Float) {
         val speed = sqrt(vx * vx + vz * vz)
         if (speed < 0.35f || dt <= 0f) return
-        val inv = 1f / speed
-        // A rate, not a per-frame dump. One pass of the hull leaves a short trail.
-        // The old 0.14 m stamp every frame piled up to several meters and the
-        // texture clipped that whole track to white.
-        val rate = (0.12f * speed).coerceIn(0.05f, 0.45f)
+        // Keel axis, same convention as the hull (+Z bow). Velocity can crab a few
+        // degrees off the bow and was planting the bright stamp beside the hull.
+        val fwdX = sin(yaw)
+        val fwdZ = cos(yaw)
+        val rate = (0.10f * speed).coerceIn(0.04f, 0.35f)
         val amp = rate * dt.coerceIn(0f, 0.05f)
-        wakeField.stamp(x + vx * inv * 1.8f, z + vz * inv * 1.8f, amp)
-        wakeField.stamp(x - vx * inv * 1.5f, z - vz * inv * 1.5f, amp * 0.45f)
+        // Astern of the transom only. A stamp ahead of the bow reads as side foam.
+        wakeField.stamp(x - fwdX * 2.4f, z - fwdZ * 2.4f, amp)
+        wakeField.stamp(x - fwdX * 4.8f, z - fwdZ * 4.8f, amp * 0.62f)
+        wakeField.stamp(x - fwdX * 7.4f, z - fwdZ * 7.4f, amp * 0.32f)
     }
 
     fun stepSurfaceFields(dt: Float, camX: Float, camZ: Float, params: SimulationParams) {

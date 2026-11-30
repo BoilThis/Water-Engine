@@ -816,7 +816,8 @@ object ShaderLibrary {
                     float hC = (texture(uWakeTex, wakeUv).r - 0.5) * 0.70;
                     float hX = (texture(uWakeTex, wakeUv + vec2(texel, 0.0)).r - 0.5) * 0.70;
                     float hZ = (texture(uWakeTex, wakeUv + vec2(0.0, texel)).r - 0.5) * 0.70;
-                    wakeSlope += vec2(hX - hC, hZ - hC) * 22.0;
+                    float metersPerTexel = max(uWakeWorldSize * texel, 0.05);
+                    wakeSlope += vec2(hX - hC, hZ - hC) / metersPerTexel * 1.25;
                     kelvinCrestFoam = max(kelvinCrestFoam, max(hC, 0.0) * 2.2);
                     propWashFoam = max(propWashFoam, max(hC, 0.0) * 1.7);
                 }
