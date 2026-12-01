@@ -8,6 +8,8 @@ enum class SimulationMode {
 
 enum class CameraViewMode(val label: String) {
     ORBIT("Orbit"),
+    CAPTAIN_FPV("Helm"),
+    SKY_FLY("Fly"),
     WATERLINE_SPLIT("Split"),
     UNDERWATER("Dive")
 }
@@ -18,30 +20,54 @@ enum class QualityTier(
     val fboScale: Float,
     val cloudSteps: Int,
     val ssfrBlurRadius: Int,
+    val shadowMapSize: Int,
+    val shadowPcfTaps: Int,
+    val reflScale: Float,
+    val reflMaxDim: Int,
+    val underwaterRaySteps: Int,
+    val swashStepStride: Int,
     val label: String
 ) {
     LOW(
         gridResolution = 72,
         pbfParticleCount = 520,
         fboScale = 0.62f,
-        cloudSteps = 4,
+        cloudSteps = 6,
         ssfrBlurRadius = 3,
+        shadowMapSize = 1024,
+        shadowPcfTaps = 4,
+        reflScale = 0.24f,
+        reflMaxDim = 448,
+        underwaterRaySteps = 3,
+        swashStepStride = 3,
         label = "LOW"
     ),
     MEDIUM(
         gridResolution = 104,
         pbfParticleCount = 860,
-        fboScale = 0.80f,
-        cloudSteps = 6,
+        fboScale = 0.78f,
+        cloudSteps = 10,
         ssfrBlurRadius = 4,
+        shadowMapSize = 1536,
+        shadowPcfTaps = 6,
+        reflScale = 0.32f,
+        reflMaxDim = 640,
+        underwaterRaySteps = 6,
+        swashStepStride = 2,
         label = "MED"
     ),
     HIGH(
         gridResolution = 144,
         pbfParticleCount = 1220,
-        fboScale = 1.0f,
-        cloudSteps = 8,
+        fboScale = 0.94f,
+        cloudSteps = 14,
         ssfrBlurRadius = 5,
+        shadowMapSize = 2048,
+        shadowPcfTaps = 8,
+        reflScale = 0.42f,
+        reflMaxDim = 896,
+        underwaterRaySteps = 10,
+        swashStepStride = 1,
         label = "HIGH"
     )
 }
@@ -55,6 +81,29 @@ enum class PropKind {
     BUOY,
     CRATE,
     BOAT
+}
+
+enum class VesselType(
+    val shortLabel: String,
+    val displayName: String,
+    val subtitle: String
+) {
+    PATROL_CRUISER("Cruiser", "Patrol Cruiser", "Deep-V Planing"),
+    RACING_HYDROPLANE("Hydro", "Racing Hydroplane", "3-Point 80 kt"),
+    LUXURY_YACHT("Yacht", "Luxury Yacht", "Tri-Deck Superyacht"),
+    CONTAINER_FREIGHTER("Freighter", "Container Freighter", "Bulbous Displacement")
+}
+
+enum class CloudType(
+    val shaderId: Int,
+    val label: String
+) {
+    AUTO(0, "Auto"),
+    CUMULUS(1, "Cumulus"),
+    STORM_ANVIL(2, "Anvil"),
+    CIRRUS(3, "Cirrus"),
+    STRATUS(4, "Stratus"),
+    CLEAR(5, "Clear")
 }
 
 enum class SimulationPreset(
@@ -84,10 +133,14 @@ data class SimulationParams(
     val peakWavelengthM: Float = 42f,       // dominant wavelength, meters
     val crossWind: Float = 0.16f,           // 0..1 secondary lobe 90 degrees off the wind
     val timeScale: Float = 1.0f,
-    // Optics & Lighting
-    val sunElevationDeg: Float = 38f,       // 6..80 deg
-    val sunAzimuthDeg: Float = 205f,
+    // Optics, Sky & Volumetric Atmosphere
+    val sunElevationDeg: Float = 38f,       // -18 (midnight)..80 deg (noon)
+    val sunAzimuthDeg: Float = 205f,        // 0..360 deg
     val cloudCoverage: Float = 0.44f,       // 0.0..1.0
+    val cloudType: CloudType = CloudType.AUTO,
+    val cloudAltitude: Float = 0.48f,       // 0.0..1.0 (low coastal deck -> high billowing towers)
+    val atmosphereHaze: Float = 0.42f,      // 0.0..1.0 (Mie turbidity + crepuscular sunbeams)
+    val cloudShadowsEnabled: Boolean = true,
     val fresnelStrength: Float = 0.94f,     // 0.2..1.5
     val foamThreshold: Float = 0.48f,       // 0.15..0.95
     val foamCrestStrength: Float = 0.90f,
@@ -105,6 +158,11 @@ data class SimulationParams(
     val rainIntensity: Float = 0.65f,
     val sprayEnabled: Boolean = true,
     val boatAutopilot: Boolean = true,
+    val boatAnchored: Boolean = false,
+    val followBoatCamera: Boolean = false,
+    val vesselType: VesselType = VesselType.PATROL_CRUISER,
+    val boatWeightScale: Float = 1.0f,      // 0.5..3.0x displacement weight multiplier
+    val boatEnginePower: Float = 1.50f,     // 0.6..4.0x propulsion power multiplier
     // PBF Particle Tank
     val tankLiquidSurface: Boolean = true,
     val pbfSubsteps: Int = 3,               // 2..5
@@ -116,13 +174,15 @@ data class SimulationParams(
         fun forPreset(
             preset: SimulationPreset,
             currentQuality: QualityTier = QualityTier.HIGH,
-            autoQuality: Boolean = true
+            autoQuality: Boolean = true,
+            vesselType: VesselType = VesselType.PATROL_CRUISER
         ): SimulationParams = when (preset) {
             SimulationPreset.TROPICAL_COVE -> SimulationParams(
                 mode = SimulationMode.COASTAL_SHORE,
                 activePreset = preset,
                 qualityTier = currentQuality,
                 autoQualityEnabled = autoQuality,
+                vesselType = vesselType,
                 cameraViewMode = CameraViewMode.ORBIT,
                 windSpeed = 9.0f,
                 windDirectionDeg = 215f,
@@ -135,6 +195,10 @@ data class SimulationParams(
                 sunElevationDeg = 34f,
                 sunAzimuthDeg = 200f,
                 cloudCoverage = 0.48f,
+                cloudType = CloudType.AUTO,
+                cloudAltitude = 0.48f,
+                atmosphereHaze = 0.36f,
+                cloudShadowsEnabled = true,
                 fresnelStrength = 0.96f,
                 foamThreshold = 0.50f,
                 surfaceDetail = 0.56f,
@@ -153,6 +217,7 @@ data class SimulationParams(
                 activePreset = preset,
                 qualityTier = currentQuality,
                 autoQualityEnabled = autoQuality,
+                vesselType = vesselType,
                 cameraViewMode = CameraViewMode.ORBIT,
                 windSpeed = 10.5f,
                 windDirectionDeg = 212f,
@@ -162,9 +227,13 @@ data class SimulationParams(
                 crossWind = 0.12f,
                 colorMode = WaterColorMode.ARTIST,
                 jerlov = JerlovType.IB,
-                sunElevationDeg = 9.5f,
+                sunElevationDeg = 7.5f,
                 sunAzimuthDeg = 192f,
                 cloudCoverage = 0.46f,
+                cloudType = CloudType.AUTO,
+                cloudAltitude = 0.45f,
+                atmosphereHaze = 0.68f,
+                cloudShadowsEnabled = true,
                 fresnelStrength = 1.08f,
                 foamThreshold = 0.48f,
                 surfaceDetail = 0.54f,
@@ -183,6 +252,7 @@ data class SimulationParams(
                 activePreset = preset,
                 qualityTier = currentQuality,
                 autoQualityEnabled = autoQuality,
+                vesselType = vesselType,
                 cameraViewMode = CameraViewMode.ORBIT,
                 windSpeed = 13.5f,
                 windDirectionDeg = 135f,
@@ -195,6 +265,10 @@ data class SimulationParams(
                 sunElevationDeg = 26f,
                 sunAzimuthDeg = 200f,
                 cloudCoverage = 0.52f,
+                cloudType = CloudType.AUTO,
+                cloudAltitude = 0.52f,
+                atmosphereHaze = 0.42f,
+                cloudShadowsEnabled = true,
                 fresnelStrength = 1.05f,
                 foamThreshold = 0.48f,
                 surfaceDetail = 0.62f,
@@ -213,6 +287,7 @@ data class SimulationParams(
                 activePreset = preset,
                 qualityTier = currentQuality,
                 autoQualityEnabled = autoQuality,
+                vesselType = vesselType,
                 cameraViewMode = CameraViewMode.ORBIT,
                 windSpeed = 24.5f,
                 windDirectionDeg = 160f,
@@ -225,6 +300,10 @@ data class SimulationParams(
                 sunElevationDeg = 14f,
                 sunAzimuthDeg = 195f,
                 cloudCoverage = 0.86f,
+                cloudType = CloudType.AUTO,
+                cloudAltitude = 0.34f,
+                atmosphereHaze = 0.72f,
+                cloudShadowsEnabled = true,
                 fresnelStrength = 1.12f,
                 foamThreshold = 0.44f,
                 surfaceDetail = 0.64f,
@@ -244,6 +323,7 @@ data class SimulationParams(
                 activePreset = preset,
                 qualityTier = currentQuality,
                 autoQualityEnabled = autoQuality,
+                vesselType = vesselType,
                 cameraViewMode = CameraViewMode.ORBIT,
                 sunElevationDeg = 46f,
                 sunAzimuthDeg = 215f,
@@ -262,6 +342,7 @@ data class SimulationParams(
                 activePreset = preset,
                 qualityTier = currentQuality,
                 autoQualityEnabled = autoQuality,
+                vesselType = vesselType,
                 cameraViewMode = CameraViewMode.ORBIT,
                 sunElevationDeg = 40f,
                 sunAzimuthDeg = 200f,
@@ -309,5 +390,13 @@ data class EngineTelemetry(
     val propCount: Int = 0,
     val particleCount: Int = 0,
     val simTick: Long = 0L,
+    val hasBoat: Boolean = false,
+    val activeVessel: VesselType = VesselType.PATROL_CRUISER,
+    val boatSpeedKnots: Float = 0f,
+    val boatAnchored: Boolean = false,
+    val boatGrounded: Boolean = false,
+    val boatPlaning: Boolean = false,
+    val boatAirborne: Boolean = false,
+    val cameraAltitudeMeters: Float = 0f,
     val shaderError: String? = null
 )

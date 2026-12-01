@@ -79,10 +79,10 @@ object ClipmapBuilder {
                     val x1 = x0 + spacing
                     val z1 = z0 + spacing
                     if (ring > 0 &&
-                        max(abs(x0), abs(z0)) < inner &&
-                        max(abs(x1), abs(z0)) < inner &&
-                        max(abs(x0), abs(z1)) < inner &&
-                        max(abs(x1), abs(z1)) < inner
+                        max(abs(x0), abs(z0)) <= inner + 1e-3f &&
+                        max(abs(x1), abs(z0)) <= inner + 1e-3f &&
+                        max(abs(x0), abs(z1)) <= inner + 1e-3f &&
+                        max(abs(x1), abs(z1)) <= inner + 1e-3f
                     ) {
                         continue
                     }

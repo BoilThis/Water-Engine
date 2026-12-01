@@ -56,10 +56,10 @@ class GlRenderTargets {
         private set
 
     fun ensureSceneTarget(viewportWidth: Int, viewportHeight: Int, scale: Float) {
-        // Maximum visual fidelity: full native res on HIGH, gentle adaptive scaling on MED/LOW
-        val effScale = scale.coerceIn(0.72f, 1.0f)
-        val targetW = (viewportWidth * effScale).toInt().coerceIn(64, 2560)
-        val targetH = (viewportHeight * effScale).toInt().coerceIn(64, 2560)
+        // High-FPS refraction target (capped at 1152px to keep high-DPI screens smooth)
+        val effScale = (scale * 0.72f).coerceIn(0.48f, 0.76f)
+        val targetW = (viewportWidth * effScale).toInt().coerceIn(64, 1152)
+        val targetH = (viewportHeight * effScale).toInt().coerceIn(64, 1152)
         if (sceneReady && sceneWidth == targetW && sceneHeight == targetH) return
 
         destroySceneTarget()
@@ -210,7 +210,7 @@ class GlRenderTargets {
         ssfrRawDepthRb = 0; ssfrWidth = 0; ssfrHeight = 0; ssfrReady = false
     }
 
-    // Half-Res Planar Water Reflection Target (Island, Palms, Rocks, Cruiser)
+    // Half-Res Planar Water Reflection Target (Island, Palms, Rocks, Pier, Vessels)
     var reflFbo = 0
         private set
     var reflColorTex = 0
@@ -221,6 +221,16 @@ class GlRenderTargets {
     var reflHeight = 0
         private set
     var reflReady = false
+        private set
+
+    // Directional Sun Shadow Map Target (24-bit hardware depth FBO for crisp PCF sun shadows)
+    var shadowFbo = 0
+        private set
+    var shadowDepthTex = 0
+        private set
+    var shadowSize = 0
+        private set
+    var shadowReady = false
         private set
 
     // Full-Res Main Composite + Quarter-Res Separable HDR Sun-Glitter Bloom Targets
@@ -251,10 +261,16 @@ class GlRenderTargets {
     var bloomReady = false
         private set
 
-    fun ensureReflectionTarget(viewportWidth: Int, viewportHeight: Int, scale: Float) {
-        val effScale = (scale * 0.50f).coerceIn(0.32f, 0.52f)
-        val targetW = (viewportWidth * effScale).toInt().coerceIn(64, 1280)
-        val targetH = (viewportHeight * effScale).toInt().coerceIn(64, 1280)
+    fun ensureReflectionTarget(
+        viewportWidth: Int,
+        viewportHeight: Int,
+        scale: Float,
+        maxDim: Int = 768
+    ) {
+        val effScale = scale.coerceIn(0.24f, 0.55f)
+        val cap = maxDim.coerceIn(256, 1024)
+        val targetW = (viewportWidth * effScale).toInt().coerceIn(64, cap)
+        val targetH = (viewportHeight * effScale).toInt().coerceIn(64, cap)
         if (reflReady && reflWidth == targetW && reflHeight == targetH) return
 
         destroyReflectionTarget()
@@ -316,11 +332,65 @@ class GlRenderTargets {
         reflWidth = 0; reflHeight = 0; reflReady = false
     }
 
+    fun ensureShadowTarget(size: Int) {
+        val targetSize = size.coerceIn(512, 2048)
+        if (shadowReady && shadowSize == targetSize) return
+
+        destroyShadowTarget()
+
+        val fbos = IntArray(1)
+        val texs = IntArray(1)
+        GLES30.glGenFramebuffers(1, fbos, 0)
+        GLES30.glGenTextures(1, texs, 0)
+
+        shadowFbo = fbos[0]
+        shadowDepthTex = texs[0]
+
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, shadowDepthTex)
+        GLES30.glTexImage2D(
+            GLES30.GL_TEXTURE_2D, 0, GLES30.GL_DEPTH_COMPONENT24,
+            targetSize, targetSize, 0, GLES30.GL_DEPTH_COMPONENT, GLES30.GL_UNSIGNED_INT, null
+        )
+        // Core GLES 3.0 hardware 2x2 bilinear depth comparison (sampler2DShadow) for silky smooth PCF
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_LINEAR)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_LINEAR)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_S, GLES30.GL_CLAMP_TO_EDGE)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_CLAMP_TO_EDGE)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_COMPARE_MODE, GLES30.GL_COMPARE_REF_TO_TEXTURE)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_COMPARE_FUNC, GLES30.GL_LEQUAL)
+
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, shadowFbo)
+        GLES30.glFramebufferTexture2D(
+            GLES30.GL_FRAMEBUFFER, GLES30.GL_DEPTH_ATTACHMENT,
+            GLES30.GL_TEXTURE_2D, shadowDepthTex, 0
+        )
+        GLES30.glDrawBuffers(1, intArrayOf(GLES30.GL_NONE), 0)
+        GLES30.glReadBuffer(GLES30.GL_NONE)
+
+        val status = GLES30.glCheckFramebufferStatus(GLES30.GL_FRAMEBUFFER)
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, 0)
+
+        if (status == GLES30.GL_FRAMEBUFFER_COMPLETE) {
+            shadowSize = targetSize
+            shadowReady = true
+        } else {
+            Log.e(TAG, "Directional Sun Shadow FBO incomplete: status=$status")
+            destroyShadowTarget()
+        }
+    }
+
+    fun destroyShadowTarget() {
+        if (shadowFbo != 0) GLES30.glDeleteFramebuffers(1, intArrayOf(shadowFbo), 0)
+        if (shadowDepthTex != 0) GLES30.glDeleteTextures(1, intArrayOf(shadowDepthTex), 0)
+        shadowFbo = 0; shadowDepthTex = 0; shadowSize = 0; shadowReady = false
+    }
+
     fun ensureBloomTargets(viewportWidth: Int, viewportHeight: Int) {
         val mW = viewportWidth.coerceIn(64, 2560)
         val mH = viewportHeight.coerceIn(64, 2560)
-        val bW = (mW / 4).coerceIn(32, 640)
-        val bH = (mH / 4).coerceIn(32, 640)
+        val bW = (mW / 4).coerceIn(32, 480)
+        val bH = (mH / 4).coerceIn(32, 480)
         if (mainReady && bloomReady && mainWidth == mW && mainHeight == mH && bloomWidth == bW && bloomHeight == bH) {
             return
         }
@@ -411,6 +481,7 @@ class GlRenderTargets {
     fun destroyAll() {
         destroySceneTarget()
         destroyReflectionTarget()
+        destroyShadowTarget()
         destroyBloomTargets()
         destroySsfrTargets()
     }

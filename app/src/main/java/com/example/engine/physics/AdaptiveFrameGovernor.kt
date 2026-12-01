@@ -61,17 +61,18 @@ class AdaptiveFrameGovernor(
         windowSeconds = 0f
 
         val nextTier = when {
-            avgFps < 48f && effectiveTier == QualityTier.HIGH -> QualityTier.MEDIUM
-            avgFps < 45f && effectiveTier == QualityTier.MEDIUM -> QualityTier.LOW
-            avgFps > 57f && effectiveTier == QualityTier.LOW -> QualityTier.MEDIUM
-            avgFps > 58f && effectiveTier == QualityTier.MEDIUM -> QualityTier.HIGH
+            avgFps < 40f && effectiveTier == QualityTier.HIGH -> QualityTier.MEDIUM
+            avgFps < 30f && effectiveTier == QualityTier.MEDIUM -> QualityTier.LOW
+            avgFps > 46f && effectiveTier == QualityTier.LOW -> QualityTier.MEDIUM
+            avgFps > 52f && effectiveTier == QualityTier.MEDIUM -> QualityTier.HIGH
             else -> effectiveTier
         }
 
         return if (nextTier != effectiveTier) {
+            val upgraded = nextTier.ordinal > effectiveTier.ordinal
             effectiveTier = nextTier
             // Longer cooldown after upgrading to avoid ping-pong oscillation
-            cooldownSeconds = if (nextTier.ordinal > effectiveTier.ordinal) 3.5f else 2.2f
+            cooldownSeconds = if (upgraded) 3.5f else 2.4f
             true
         } else {
             false

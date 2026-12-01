@@ -23,17 +23,19 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.example.engine.gl.WaterEngineRenderer
+import com.example.engine.model.CameraViewMode
 import com.example.engine.model.TouchMode
 import kotlin.math.abs
 
 /**
  * Full-screen OpenGL ES 3.0 viewport hosted in Jetpack Compose with proper lifecycle
- * management and dual-mode multi-touch gestures (Orbit/Pinch/Double-Tap OR Water Stir).
+ * management and dual-mode multi-touch gestures (Orbit/Pinch/Double-Tap, Sky Free-Look, OR Water Stir).
  */
 @Composable
 fun WaterViewport(
     renderer: WaterEngineRenderer,
     touchMode: TouchMode,
+    cameraViewMode: CameraViewMode = CameraViewMode.ORBIT,
     onOrbit: (Float, Float) -> Unit,
     onZoom: (Float) -> Unit,
     onStir: (Float, Float, Float, Float) -> Unit,
@@ -67,7 +69,8 @@ fun WaterViewport(
             .onSizeChanged { size ->
                 if (size.width > 0 && size.height > 0) viewportSize = size
             }
-            .pointerInput(touchMode) {
+            .pointerInput(touchMode, cameraViewMode) {
+                val isSkyFly = cameraViewMode == CameraViewMode.SKY_FLY
                 awaitEachGesture {
                     val down = awaitFirstDown(requireUnconsumed = false)
                     val w = viewportSize.width.coerceAtLeast(1).toFloat()
@@ -75,7 +78,7 @@ fun WaterViewport(
                     val downTime = System.currentTimeMillis()
                     var totalMove = 0f
 
-                    if (touchMode == TouchMode.STIR_WATER) {
+                    if (!isSkyFly && touchMode == TouchMode.STIR_WATER) {
                         onStir(down.position.x / w, down.position.y / h, 0f, 0f)
                     }
 
@@ -99,7 +102,7 @@ fun WaterViewport(
                         } else {
                             val change = event.changes.first()
                             val delta = change.position - change.previousPosition
-                            if (touchMode == TouchMode.ORBIT_CAMERA) {
+                            if (isSkyFly || touchMode == TouchMode.ORBIT_CAMERA) {
                                 if (abs(delta.x) > 0.2f || abs(delta.y) > 0.2f) {
                                     onOrbit(delta.x / w, delta.y / h)
                                 }
@@ -119,8 +122,8 @@ fun WaterViewport(
                         event.changes.forEach { it.consume() }
                     }
 
-                    // Double-tap resets camera cleanly in Orbit mode
-                    if (touchMode == TouchMode.ORBIT_CAMERA && totalMove < 18f) {
+                    // Double-tap resets camera cleanly in Orbit mode (disabled in Sky Free-Flight)
+                    if (!isSkyFly && touchMode == TouchMode.ORBIT_CAMERA && totalMove < 18f) {
                         val upTime = System.currentTimeMillis()
                         if (upTime - lastTapTimeMs < 320L) {
                             onResetCamera()

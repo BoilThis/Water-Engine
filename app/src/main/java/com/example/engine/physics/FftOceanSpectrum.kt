@@ -36,12 +36,15 @@ class FftOceanSpectrum {
         const val MICRO_LOG2_N = 8
         const val MICRO_SIZE = MICRO_N * MICRO_N
 
-        const val L0 = 48.0f   // Cascade 0 tile length (meters) - primary rolling swell
-        const val L1 = 13.7f   // Cascade 1 tile length (meters) - mid wind chop
-        const val L2 = 3.1f    // Cascade 2 tile length (meters) - fine capillary micro-facets
+        const val L_MACRO = 112.0f // Cascade M tile length (meters) - macro deep-ocean swell
+        const val L0 = 48.0f       // Cascade 0 tile length (meters) - primary rolling swell
+        const val L1 = 13.7f       // Cascade 1 tile length (meters) - mid wind chop
+        const val L2 = 3.1f        // Cascade 2 tile length (meters) - fine capillary micro-facets
 
         const val DISP_SCALE = 3.2f
         const val HEIGHT_SCALE = 3.2f
+        const val MACRO_HEIGHT_SCALE = 2.4f
+        const val MACRO_SLOPE_SCALE = 1.4f
         const val SLOPE_SCALE0 = 2.0f
         const val SLOPE_SCALE1 = 2.4f
         const val MICRO_SLOPE_SCALE = 1.8f
@@ -64,8 +67,10 @@ class FftOceanSpectrum {
     private val gaussIm0 = FloatArray(GRID_SIZE)
     private val gaussRe1 = FloatArray(GRID_SIZE)
     private val gaussIm1 = FloatArray(GRID_SIZE)
+    private val gaussReM = FloatArray(GRID_SIZE)
+    private val gaussImM = FloatArray(GRID_SIZE)
 
-    // Base t=0 spectra h0(k) and dispersion omega(k) for Cascade 0 & Cascade 1
+    // Base t=0 spectra h0(k) and dispersion omega(k) for Cascade 0, Cascade 1 & Cascade M (macro swell)
     private val h0Re0 = FloatArray(GRID_SIZE)
     private val h0Im0 = FloatArray(GRID_SIZE)
     private val omega0 = FloatArray(GRID_SIZE)
@@ -74,15 +79,22 @@ class FftOceanSpectrum {
     private val h0Im1 = FloatArray(GRID_SIZE)
     private val omega1 = FloatArray(GRID_SIZE)
 
+    private val h0ReM = FloatArray(GRID_SIZE)
+    private val h0ImM = FloatArray(GRID_SIZE)
+    private val omegaM = FloatArray(GRID_SIZE)
+
     // Precomputed wave vector components & normalized directions for N=64
     private val kx0 = FloatArray(N)
     private val kx1 = FloatArray(N)
+    private val kxM = FloatArray(N)
 
     // Working complex buffers (zero allocation per frame)
     private val htRe0 = FloatArray(GRID_SIZE)
     private val htIm0 = FloatArray(GRID_SIZE)
     private val htRe1 = FloatArray(GRID_SIZE)
     private val htIm1 = FloatArray(GRID_SIZE)
+    private val htReM = FloatArray(GRID_SIZE)
+    private val htImM = FloatArray(GRID_SIZE)
 
     private val bufRe = FloatArray(GRID_SIZE)
     private val bufIm = FloatArray(GRID_SIZE)
@@ -92,12 +104,15 @@ class FftOceanSpectrum {
     // Real spatial output grids (used directly for GPU packing AND exact 6-DOF CPU buoyancy!)
     val height0 = FloatArray(GRID_SIZE)
     val height1 = FloatArray(GRID_SIZE)
+    val heightM = FloatArray(GRID_SIZE)
     val dispX0 = FloatArray(GRID_SIZE)
     val dispZ0 = FloatArray(GRID_SIZE)
     val slopeX0 = FloatArray(GRID_SIZE)
     val slopeZ0 = FloatArray(GRID_SIZE)
     val slopeX1 = FloatArray(GRID_SIZE)
     val slopeZ1 = FloatArray(GRID_SIZE)
+    val slopeXM = FloatArray(GRID_SIZE)
+    val slopeZM = FloatArray(GRID_SIZE)
     val dispX1 = FloatArray(GRID_SIZE)
     val dispZ1 = FloatArray(GRID_SIZE)
     val fold0 = FloatArray(GRID_SIZE)
@@ -110,17 +125,21 @@ class FftOceanSpectrum {
     val dispTex0Buffer: ByteBuffer = ByteBuffer.allocateDirect(GRID_SIZE * 4).order(ByteOrder.nativeOrder())
     val normTex0Buffer: ByteBuffer = ByteBuffer.allocateDirect(GRID_SIZE * 4).order(ByteOrder.nativeOrder())
     val normTex1Buffer: ByteBuffer = ByteBuffer.allocateDirect(GRID_SIZE * 4).order(ByteOrder.nativeOrder())
+    val dispTexMacroBuffer: ByteBuffer = ByteBuffer.allocateDirect(GRID_SIZE * 4).order(ByteOrder.nativeOrder())
     val microTexABuffer: ByteBuffer = ByteBuffer.allocateDirect(MICRO_SIZE * 4).order(ByteOrder.nativeOrder())
     val microTexBBuffer: ByteBuffer = ByteBuffer.allocateDirect(MICRO_SIZE * 4).order(ByteOrder.nativeOrder())
 
     private val dispTex0Bytes = ByteArray(GRID_SIZE * 4)
     private val normTex0Bytes = ByteArray(GRID_SIZE * 4)
     private val normTex1Bytes = ByteArray(GRID_SIZE * 4)
+    private val dispTexMacroBytes = ByteArray(GRID_SIZE * 4)
 
     @Volatile
     var microTexturesDirty: Boolean = true
         private set
 
+    var tileLMacro: Float = L_MACRO
+        private set
     var tileL0: Float = L0
         private set
     var tileL1: Float = L1
@@ -149,9 +168,11 @@ class FftOceanSpectrum {
             val signed = if (i < N / 2) i else i - N
             kx0[i] = (2.0 * PI * signed / L0).toFloat()
             kx1[i] = (2.0 * PI * signed / L1).toFloat()
+            kxM[i] = (2.0 * PI * signed / L_MACRO).toFloat()
         }
         fillGaussianField(gaussRe0, gaussIm0, seed = 0x1A2B3C4D)
         fillGaussianField(gaussRe1, gaussIm1, seed = 0x5E6F7A8B)
+        fillGaussianField(gaussReM, gaussImM, seed = 0x7B4C91E3)
         synthesizeCapillaryMaps256(windDirRad = 2.35f, windSpeed = 12f)
     }
 
@@ -193,9 +214,11 @@ class FftOceanSpectrum {
 
             tileL0 = (peakWavelength * 2.2f).coerceIn(24f, 220f)
             tileL1 = (tileL0 / 3.5f).coerceIn(8f, 64f)
+            // Irrational-ratio macro swell tile prevents aerial horizon tiling at 160m Sky Fly altitude
+            tileLMacro = (tileL0 * 2.41f).coerceIn(108f, 340f)
             rebuildKAxis()
 
-            // Cascade 0 is centered on the requested peak. Cascade 1 sits just above it.
+            // Cascade 0 is centered on the requested peak. Cascade 1 sits above it; Cascade M carries long deep-ocean swells.
             buildBaseSpectrum(
                 h0Re = h0Re0, h0Im = h0Im0, omega = omega0,
                 gRe = gaussRe0, gIm = gaussIm0,
@@ -219,6 +242,17 @@ class FftOceanSpectrum {
                 crossWind = crossWind,
                 trackPeak = false
             )
+            buildBaseSpectrum(
+                h0Re = h0ReM, h0Im = h0ImM, omega = omegaM,
+                gRe = gaussReM, gIm = gaussImM,
+                kAxis = kxM,
+                windSpeed = windSpeed, windDirRad = windDirRad,
+                ampScale = waveHeight * 0.28f,
+                kMin = kp * 0.11f, kMax = kp * 0.58f,
+                swellAlignment = 4.2f,
+                crossWind = crossWind * 0.45f,
+                trackPeak = false
+            )
 
             if (kotlin.math.abs(windDirRad - lastMicroWindDir) > 0.14f ||
                 kotlin.math.abs(windSpeed - lastMicroWindSpeed) > 3.5f ||
@@ -228,9 +262,10 @@ class FftOceanSpectrum {
             }
         }
 
-        // 1. Evaluate time-evolved Hermitian spectra H0(k, t) and H1(k, t)
+        // 1. Evaluate time-evolved Hermitian spectra H0(k, t), H1(k, t), and HM(k, t)
         evaluateTimeSpectrum(h0Re0, h0Im0, omega0, simTime, htRe0, htIm0)
         evaluateTimeSpectrum(h0Re1, h0Im1, omega1, simTime, htRe1, htIm1)
+        evaluateTimeSpectrum(h0ReM, h0ImM, omegaM, simTime, htReM, htImM)
 
         // 2. FFT #1: Pack H0 (real) + i * H1 (imag) -> height0, height1
         for (i in 0 until GRID_SIZE) {
@@ -243,8 +278,8 @@ class FftOceanSpectrum {
         System.arraycopy(bufRe, 0, height0, 0, GRID_SIZE)
         System.arraycopy(bufIm, 0, height1, 0, GRID_SIZE)
 
-        // 3. FFT #2: Pack Dx0 + i * Dz0 -> dispX0, dispZ0
-        val lambda0 = (0.35f + chop * 0.72f).coerceIn(0.15f, 1.25f)
+        // 3. FFT #2: Pack Dx0 + i * Dz0 -> dispX0, dispZ0 (bounded below mesh Nyquist fold limit)
+        val lambda0 = (0.30f + chop * 0.56f).coerceIn(0.15f, 0.92f)
         packChopSpectrum(htRe0, htIm0, kx0, lambda0, bufRe, bufIm)
         ifft2D64(bufRe, bufIm)
         System.arraycopy(bufRe, 0, dispX0, 0, GRID_SIZE)
@@ -268,6 +303,17 @@ class FftOceanSpectrum {
         ifft2D64(bufRe, bufIm)
         System.arraycopy(bufRe, 0, dispX1, 0, GRID_SIZE)
         System.arraycopy(bufIm, 0, dispZ1, 0, GRID_SIZE)
+
+        // 6b. FFT #6 & #7: 4th Macro Deep-Ocean Swell Cascade (heightM, slopeXM, slopeZM)
+        System.arraycopy(htReM, 0, bufRe, 0, GRID_SIZE)
+        System.arraycopy(htImM, 0, bufIm, 0, GRID_SIZE)
+        ifft2D64(bufRe, bufIm)
+        System.arraycopy(bufRe, 0, heightM, 0, GRID_SIZE)
+
+        packSlopeSpectrum(htReM, htImM, kxM, bufRe, bufIm)
+        ifft2D64(bufRe, bufIm)
+        System.arraycopy(bufRe, 0, slopeXM, 0, GRID_SIZE)
+        System.arraycopy(bufIm, 0, slopeZM, 0, GRID_SIZE)
 
         // 7. Compute calibrated crest-only 2D Jacobian compression (never floods storm troughs!)
         val stormNorm = 1f / (1f + max(0f, waveHeight - 1.05f) * 0.55f)
@@ -385,9 +431,26 @@ class FftOceanSpectrum {
         val sz1 = bilerp(slopeZ1, j00, j10, j01, j11, fx1, fz1)
         val f1 = bilerp(persistentFoam1, j00, j10, j01, j11, fx1, fz1)
 
-        out[0] = h0 + h1 * 0.52f
-        out[1] = sx0 + sx1 * 0.65f
-        out[2] = sz0 + sz1 * 0.65f
+        // Cascade M (4th macro swell band) wrap-around bilinear lookup
+        val uM = ((px / tileLMacro) % 1f + 1f) % 1f * N
+        val vM = ((pz / tileLMacro) % 1f + 1f) % 1f * N
+        val xMa = uM.toInt() and (N - 1)
+        val zMa = vM.toInt() and (N - 1)
+        val xMb = (xMa + 1) and (N - 1)
+        val zMb = (zMa + 1) and (N - 1)
+        val fxM = uM - xMa
+        val fzM = vM - zMa
+        val m00 = zMa * N + xMa
+        val m10 = zMa * N + xMb
+        val m01 = zMb * N + xMa
+        val m11 = zMb * N + xMb
+        val hM = bilerp(heightM, m00, m10, m01, m11, fxM, fzM)
+        val sxM = bilerp(slopeXM, m00, m10, m01, m11, fxM, fzM)
+        val szM = bilerp(slopeZM, m00, m10, m01, m11, fxM, fzM)
+
+        out[0] = h0 + h1 * 0.52f + hM * 0.36f
+        out[1] = sx0 + sx1 * 0.65f + sxM * 0.34f
+        out[2] = sz0 + sz1 * 0.65f + szM * 0.34f
         out[3] = max(f0, f1)
     }
 
@@ -401,6 +464,7 @@ class FftOceanSpectrum {
             val signed = if (i < N / 2) i else i - N
             kx0[i] = (2.0 * PI * signed / tileL0).toFloat()
             kx1[i] = (2.0 * PI * signed / tileL1).toFloat()
+            kxM[i] = (2.0 * PI * signed / tileLMacro).toFloat()
         }
     }
 
@@ -556,11 +620,13 @@ class FftOceanSpectrum {
                 val idx = row + ix
                 val negIdx = negRow + negX
 
-                val phase = omega[idx] * t
+                // Negative time phase paired with the +i inverse FFT produces cos(k·x - w*t),
+                // so spectral energy aligned with +windDir visually propagates strictly along +windDir.
+                val phase = -omega[idx] * t
                 val c = cos(phase)
                 val s = sin(phase)
 
-                // h0(k) * e^(i*w*t) + conj(h0(-k)) * e^(-i*w*t)  -> guarantees exact Hermitian symmetry!
+                // h0(k) * e^(-i*w*t) + conj(h0(-k)) * e^(+i*w*t)  -> guarantees exact Hermitian symmetry!
                 val aRe = h0Re[idx]
                 val aIm = h0Im[idx]
                 val bRe = h0Re[negIdx]
@@ -745,6 +811,12 @@ class FftOceanSpectrum {
             normTex1Bytes[b + 1] = encodeSigned(slopeZ1[i], SLOPE_SCALE1)
             normTex1Bytes[b + 2] = encodeUnit(persistentFoam1[i])
             normTex1Bytes[b + 3] = encodeSigned(height1[i], 1.4f)
+
+            val mSlopeMag = sqrt(slopeXM[i] * slopeXM[i] + slopeZM[i] * slopeZM[i])
+            dispTexMacroBytes[b] = encodeSigned(heightM[i], MACRO_HEIGHT_SCALE)
+            dispTexMacroBytes[b + 1] = encodeSigned(slopeXM[i], MACRO_SLOPE_SCALE)
+            dispTexMacroBytes[b + 2] = encodeSigned(slopeZM[i], MACRO_SLOPE_SCALE)
+            dispTexMacroBytes[b + 3] = encodeUnit(mSlopeMag * 1.35f)
         }
 
         dispTex0Buffer.clear()
@@ -758,6 +830,10 @@ class FftOceanSpectrum {
         normTex1Buffer.clear()
         normTex1Buffer.put(normTex1Bytes)
         normTex1Buffer.position(0)
+
+        dispTexMacroBuffer.clear()
+        dispTexMacroBuffer.put(dispTexMacroBytes)
+        dispTexMacroBuffer.position(0)
     }
 
     /**

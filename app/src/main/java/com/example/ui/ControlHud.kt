@@ -38,8 +38,11 @@ import androidx.compose.material.icons.filled.ChevronRight
 import androidx.compose.material.icons.filled.DirectionsBoat
 import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
+import androidx.compose.material.icons.filled.Explore
+import androidx.compose.material.icons.filled.Flight
 import androidx.compose.material.icons.filled.Grain
 import androidx.compose.material.icons.filled.Layers
+import androidx.compose.material.icons.filled.MyLocation
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Pool
@@ -78,13 +81,16 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.R
 import com.example.engine.model.CameraViewMode
+import com.example.engine.model.CloudType
 import com.example.engine.model.PropKind
 import com.example.engine.model.QualityTier
 import com.example.engine.model.SimulationMode
 import com.example.engine.model.SimulationParams
 import com.example.engine.model.SimulationPreset
 import com.example.engine.model.TouchMode
+import com.example.engine.model.VesselType
 import com.example.engine.model.WaterColorMode
+import com.example.engine.physics.BoatHullProfile
 import com.example.ui.theme.AbyssalSlate
 import com.example.ui.theme.BuoySafetyAmber
 import com.example.ui.theme.GlassHairlineBorder
@@ -104,6 +110,7 @@ fun ControlHud(
     state: SimulationUiState,
     onSelectMode: (SimulationMode) -> Unit,
     onSelectPreset: (SimulationPreset) -> Unit,
+    onSelectVessel: (VesselType) -> Unit,
     onUpdateParams: ((SimulationParams) -> SimulationParams) -> Unit,
     onCycleQuality: () -> Unit,
     onSetQuality: (QualityTier) -> Unit,
@@ -113,6 +120,10 @@ fun ControlHud(
     onSpawnProp: (PropKind) -> Unit,
     onClearProps: () -> Unit,
     onToggleBoat: () -> Unit,
+    onToggleAnchor: () -> Unit,
+    onToggleFollowBoat: () -> Unit,
+    onBoatControl: (Float, Float) -> Unit,
+    onSkyFlightControl: (Float, Float, Float, Boolean) -> Unit,
     onTogglePaddle: () -> Unit,
     onToggleRain: () -> Unit,
     onTogglePause: () -> Unit,
@@ -123,6 +134,7 @@ fun ControlHud(
 ) {
     BoxWithConstraints(modifier = modifier.fillMaxSize()) {
         val isWideScreen = maxWidth >= 680.dp
+        val isTank = state.params.mode == SimulationMode.PARTICLE_TANK
 
         // 1. Top Mode Switcher & Live Telemetry Bar
         TopTelemetryBar(
@@ -141,12 +153,13 @@ fun ControlHud(
             state = state,
             onToggleTouchMode = onToggleTouchMode,
             onCycleCameraViewMode = onCycleCameraViewMode,
+            onToggleFollowBoat = onToggleFollowBoat,
             onDropProp = {
                 val nextKind = if (state.telemetry.propCount % 2 == 0) PropKind.BUOY else PropKind.CRATE
                 onSpawnProp(nextKind)
             },
             onToggleBoatOrPaddle = {
-                if (state.params.mode == SimulationMode.PARTICLE_TANK) onTogglePaddle() else onToggleBoat()
+                if (isTank) onTogglePaddle() else onToggleBoat()
             },
             onToggleRain = onToggleRain,
             onTogglePause = onTogglePause,
@@ -155,6 +168,38 @@ fun ControlHud(
                 .align(Alignment.CenterEnd)
                 .padding(end = 12.dp, top = 48.dp, bottom = 88.dp)
         )
+
+        // 2b. Floating Bottom-Left Controls (Sky Free-Flight Drone Stick OR Boat Helm Cluster)
+        val isSkyFly = state.params.cameraViewMode == CameraViewMode.SKY_FLY
+        AnimatedVisibility(
+            visible = !isTank && !state.sheetExpanded && (isSkyFly || state.telemetry.hasBoat),
+            enter = fadeIn(),
+            exit = fadeOut(),
+            modifier = Modifier
+                .align(Alignment.BottomStart)
+                .navigationBarsPadding()
+                .padding(start = 12.dp, bottom = if (isWideScreen) 18.dp else 114.dp)
+        ) {
+            if (isSkyFly) {
+                SkyFlightCluster(
+                    altitudeMeters = state.telemetry.cameraAltitudeMeters,
+                    onSkyFlightControl = onSkyFlightControl
+                )
+            } else if (state.telemetry.hasBoat) {
+                BoatHelmCluster(
+                    activeVessel = state.params.vesselType,
+                    anchored = state.params.boatAnchored || state.telemetry.boatAnchored,
+                    grounded = state.telemetry.boatGrounded,
+                    planing = state.telemetry.boatPlaning,
+                    airborne = state.telemetry.boatAirborne,
+                    autopilot = state.params.boatAutopilot,
+                    speedKnots = state.telemetry.boatSpeedKnots,
+                    onSelectVessel = onSelectVessel,
+                    onBoatControl = onBoatControl,
+                    onToggleAnchor = onToggleAnchor
+                )
+            }
+        }
 
         // 3. Collapsible Glass Control Sheet (Bottom on phones, Right-docked panel on wide tablets)
         val sheetAlignment = if (isWideScreen) Alignment.BottomEnd else Alignment.BottomCenter
@@ -203,11 +248,15 @@ fun ControlHud(
                 onToggleSheet = onToggleSheet,
                 onSelectTab = onSelectTab,
                 onSelectPreset = onSelectPreset,
+                onSelectVessel = onSelectVessel,
                 onUpdateParams = onUpdateParams,
                 onSetQuality = onSetQuality,
                 onEnableAutoQuality = onEnableAutoQuality,
                 onSpawnProp = onSpawnProp,
                 onClearProps = onClearProps,
+                onToggleBoat = onToggleBoat,
+                onToggleAnchor = onToggleAnchor,
+                onToggleFollowBoat = onToggleFollowBoat,
                 onResetScene = onResetScene
             )
         }
@@ -350,6 +399,7 @@ private fun QuickActionRail(
     state: SimulationUiState,
     onToggleTouchMode: () -> Unit,
     onCycleCameraViewMode: () -> Unit,
+    onToggleFollowBoat: () -> Unit,
     onDropProp: () -> Unit,
     onToggleBoatOrPaddle: () -> Unit,
     onToggleRain: () -> Unit,
@@ -373,13 +423,28 @@ private fun QuickActionRail(
         )
 
         if (!isTank) {
+            val camIcon = when (state.params.cameraViewMode) {
+                CameraViewMode.CAPTAIN_FPV -> Icons.Filled.Explore
+                CameraViewMode.SKY_FLY -> Icons.Filled.Flight
+                CameraViewMode.WATERLINE_SPLIT -> Icons.Filled.Water
+                else -> Icons.Filled.Pool
+            }
             QuickToolButton(
-                icon = Icons.Filled.Pool,
+                icon = camIcon,
                 contentDescription = stringResource(R.string.cd_camera_view_mode),
                 active = state.params.cameraViewMode != CameraViewMode.ORBIT,
                 activeColor = ShallowReefTeal,
                 testTag = "quick_camera_dive_button",
                 onClick = onCycleCameraViewMode
+            )
+
+            QuickToolButton(
+                icon = Icons.Filled.MyLocation,
+                contentDescription = stringResource(R.string.cd_follow_boat),
+                active = state.params.followBoatCamera,
+                activeColor = ShallowReefTeal,
+                testTag = "quick_follow_boat_button",
+                onClick = onToggleFollowBoat
             )
         }
 
@@ -472,8 +537,10 @@ private fun GestureHintPill(
     modifier: Modifier = Modifier
 ) {
     val hint = when {
+        cameraViewMode == CameraViewMode.SKY_FLY -> stringResource(R.string.hint_sky_fly)
         touchMode == TouchMode.STIR_WATER && mode == SimulationMode.PARTICLE_TANK -> stringResource(R.string.hint_stir_tank)
         touchMode == TouchMode.STIR_WATER -> stringResource(R.string.hint_stir_ocean)
+        cameraViewMode == CameraViewMode.CAPTAIN_FPV -> stringResource(R.string.hint_captain)
         cameraViewMode == CameraViewMode.WATERLINE_SPLIT -> stringResource(R.string.hint_split)
         cameraViewMode == CameraViewMode.UNDERWATER -> stringResource(R.string.hint_dive)
         else -> stringResource(R.string.hint_orbit)
@@ -499,11 +566,15 @@ private fun CollapsibleControlSheet(
     onToggleSheet: () -> Unit,
     onSelectTab: (ControlTab) -> Unit,
     onSelectPreset: (SimulationPreset) -> Unit,
+    onSelectVessel: (VesselType) -> Unit,
     onUpdateParams: ((SimulationParams) -> SimulationParams) -> Unit,
     onSetQuality: (QualityTier) -> Unit,
     onEnableAutoQuality: () -> Unit,
     onSpawnProp: (PropKind) -> Unit,
     onClearProps: () -> Unit,
+    onToggleBoat: () -> Unit,
+    onToggleAnchor: () -> Unit,
+    onToggleFollowBoat: () -> Unit,
     onResetScene: () -> Unit
 ) {
     val presetName = presetTitle(state.params.activePreset)
@@ -641,9 +712,13 @@ private fun CollapsibleControlSheet(
                         )
                         ControlTab.OBJECTS -> ObjectsTabContent(
                             params = state.params,
+                            onSelectVessel = onSelectVessel,
                             onUpdateParams = onUpdateParams,
                             onSpawnProp = onSpawnProp,
                             onClearProps = onClearProps,
+                            onToggleBoat = onToggleBoat,
+                            onToggleAnchor = onToggleAnchor,
+                            onToggleFollowBoat = onToggleFollowBoat,
                             onResetScene = onResetScene
                         )
                     }
@@ -920,14 +995,85 @@ private fun OpticsTabContent(
     params: SimulationParams,
     onUpdateParams: ((SimulationParams) -> SimulationParams) -> Unit
 ) {
+    // 1. Sky & 24-Hour Atmosphere Section
+    SectionHeaderText(text = stringResource(R.string.section_sky_atmosphere))
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .horizontalScroll(rememberScrollState()),
+        horizontalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        val presetsTod = listOf(
+            Triple("Dawn", "tod_dawn_button", Triple(3f, 92f, 0.54f)),
+            Triple("Noon", "tod_noon_button", Triple(54f, 195f, 0.34f)),
+            Triple("Golden", "tod_golden_button", Triple(8f, 228f, 0.62f)),
+            Triple("Dusk", "tod_dusk_button", Triple(-2.5f, 248f, 0.66f)),
+            Triple("Night", "tod_night_button", Triple(-13f, 275f, 0.38f))
+        )
+        presetsTod.forEach { (label, tag, cfg) ->
+            val selected = kotlin.math.abs(params.sunElevationDeg - cfg.first) < 4.5f
+            OpticsChoiceChip(
+                label = label,
+                selected = selected,
+                accentColor = if (cfg.first < 0f) ShallowReefTeal else BuoySafetyAmber,
+                testTag = tag,
+                onClick = {
+                    onUpdateParams {
+                        it.copy(
+                            sunElevationDeg = cfg.first,
+                            sunAzimuthDeg = cfg.second,
+                            atmosphereHaze = cfg.third
+                        )
+                    }
+                }
+            )
+        }
+    }
+
+    val sunPhase = when {
+        params.sunElevationDeg < -6f -> "Night"
+        params.sunElevationDeg < 3f -> "Twilight"
+        params.sunElevationDeg < 15f -> "Golden"
+        else -> "Day"
+    }
     ParamSliderRow(
         label = stringResource(R.string.label_sun_elevation),
-        valueText = "${params.sunElevationDeg.roundToInt()}°",
+        valueText = "${params.sunElevationDeg.roundToInt()}° · $sunPhase",
         value = params.sunElevationDeg,
-        range = 6f..78f,
+        range = -18f..80f,
         testTag = "slider_sun_elevation",
         onValueChange = { v -> onUpdateParams { it.copy(sunElevationDeg = v) } }
     )
+    ParamSliderRow(
+        label = stringResource(R.string.label_sun_azimuth),
+        valueText = "${params.sunAzimuthDeg.roundToInt()}°",
+        value = params.sunAzimuthDeg,
+        range = 0f..360f,
+        testTag = "slider_sun_azimuth",
+        onValueChange = { v -> onUpdateParams { it.copy(sunAzimuthDeg = v) } }
+    )
+
+    HorizontalDivider(color = GlassHairlineBorder.copy(alpha = 0.65f))
+
+    // 2. Volumetric Clouds Section
+    SectionHeaderText(text = stringResource(R.string.section_volumetric_clouds))
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .horizontalScroll(rememberScrollState()),
+        horizontalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        CloudType.entries.forEach { type ->
+            val selected = params.cloudType == type
+            OpticsChoiceChip(
+                label = type.label,
+                selected = selected,
+                accentColor = OceanicCyan,
+                testTag = "cloud_type_${type.name.lowercase()}_button",
+                onClick = { onUpdateParams { it.copy(cloudType = type) } }
+            )
+        }
+    }
     ParamSliderRow(
         label = stringResource(R.string.label_cloud_coverage),
         valueText = "${(params.cloudCoverage * 100).roundToInt()}%",
@@ -936,6 +1082,33 @@ private fun OpticsTabContent(
         testTag = "slider_cloud_coverage",
         onValueChange = { v -> onUpdateParams { it.copy(cloudCoverage = v) } }
     )
+    ParamSliderRow(
+        label = stringResource(R.string.label_cloud_altitude),
+        valueText = "${(params.cloudAltitude * 100).roundToInt()}%",
+        value = params.cloudAltitude,
+        range = 0.0f..1.0f,
+        testTag = "slider_cloud_altitude",
+        onValueChange = { v -> onUpdateParams { it.copy(cloudAltitude = v) } }
+    )
+    ParamSliderRow(
+        label = stringResource(R.string.label_atmosphere_haze),
+        valueText = "${(params.atmosphereHaze * 100).roundToInt()}%",
+        value = params.atmosphereHaze,
+        range = 0.0f..1.0f,
+        testTag = "slider_atmosphere_haze",
+        onValueChange = { v -> onUpdateParams { it.copy(atmosphereHaze = v) } }
+    )
+    ToggleRow(
+        label = stringResource(R.string.label_cloud_shadows),
+        checked = params.cloudShadowsEnabled,
+        testTag = "switch_cloud_shadows",
+        onCheckedChange = { on -> onUpdateParams { it.copy(cloudShadowsEnabled = on) } }
+    )
+
+    HorizontalDivider(color = GlassHairlineBorder.copy(alpha = 0.65f))
+
+    // 3. Water Optics Section
+    SectionHeaderText(text = stringResource(R.string.section_water_optics))
     ParamSliderRow(
         label = stringResource(R.string.label_fresnel),
         valueText = "${(params.fresnelStrength * 100).roundToInt()}%",
@@ -1011,11 +1184,59 @@ private fun OpticsTabContent(
 }
 
 @Composable
+private fun SectionHeaderText(text: String) {
+    Text(
+        text = text.uppercase(),
+        style = MaterialTheme.typography.labelSmall,
+        color = OceanicCyan,
+        fontWeight = FontWeight.SemiBold,
+        modifier = Modifier.padding(top = 2.dp)
+    )
+}
+
+@Composable
+private fun OpticsChoiceChip(
+    label: String,
+    selected: Boolean,
+    accentColor: Color,
+    testTag: String,
+    onClick: () -> Unit
+) {
+    Surface(
+        color = if (selected) accentColor else AbyssalSlate.copy(alpha = 0.62f),
+        shape = RoundedCornerShape(12.dp),
+        border = BorderStroke(1.dp, if (selected) accentColor else GlassHairlineBorder),
+        modifier = Modifier
+            .heightIn(min = 48.dp)
+            .testTag(testTag)
+            .clip(RoundedCornerShape(12.dp))
+            .clickable(onClick = onClick)
+    ) {
+        Box(
+            contentAlignment = Alignment.Center,
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp)
+        ) {
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelMedium,
+                color = if (selected) AbyssalSlate else IceWhite,
+                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                maxLines = 1
+            )
+        }
+    }
+}
+
+@Composable
 private fun ObjectsTabContent(
     params: SimulationParams,
+    onSelectVessel: (VesselType) -> Unit,
     onUpdateParams: ((SimulationParams) -> SimulationParams) -> Unit,
     onSpawnProp: (PropKind) -> Unit,
     onClearProps: () -> Unit,
+    onToggleBoat: () -> Unit,
+    onToggleAnchor: () -> Unit,
+    onToggleFollowBoat: () -> Unit,
     onResetScene: () -> Unit
 ) {
     if (params.mode == SimulationMode.PARTICLE_TANK) {
@@ -1057,6 +1278,59 @@ private fun ObjectsTabContent(
             onCheckedChange = { on -> onUpdateParams { it.copy(paddleEnabled = on) } }
         )
     } else {
+        // Active Vessel Fleet Selector (2x2 Maritime Glass grid)
+        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Text(
+                text = stringResource(R.string.label_active_vessel),
+                style = MaterialTheme.typography.bodyMedium,
+                color = IceWhite
+            )
+            val vessels = VesselType.entries
+            for (rowIndex in 0 until 2) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    for (colIndex in 0 until 2) {
+                        val vessel = vessels[rowIndex * 2 + colIndex]
+                        val selected = params.vesselType == vessel
+                        Surface(
+                            color = if (selected) OceanicCyan.copy(alpha = 0.22f) else AbyssalSlate.copy(alpha = 0.58f),
+                            shape = RoundedCornerShape(14.dp),
+                            border = BorderStroke(1.dp, if (selected) OceanicCyan else GlassHairlineBorder),
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 52.dp)
+                                .testTag("sheet_vessel_${vessel.name.lowercase()}")
+                                .clip(RoundedCornerShape(14.dp))
+                                .clickable { onSelectVessel(vessel) }
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                                verticalArrangement = Arrangement.Center
+                            ) {
+                                Text(
+                                    text = vessel.displayName,
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = if (selected) OceanicCyan else IceWhite,
+                                    fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Text(
+                                    text = vessel.subtitle,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = SeaMist,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -1115,7 +1389,41 @@ private fun ObjectsTabContent(
             label = stringResource(R.string.label_boat_autopilot),
             checked = params.boatAutopilot,
             testTag = "switch_boat_autopilot",
-            onCheckedChange = { on -> onUpdateParams { it.copy(boatAutopilot = on) } }
+            onCheckedChange = { onToggleBoat() }
+        )
+        ToggleRow(
+            label = stringResource(R.string.label_boat_anchor),
+            checked = params.boatAnchored,
+            testTag = "switch_boat_anchor",
+            onCheckedChange = { onToggleAnchor() }
+        )
+        ToggleRow(
+            label = stringResource(R.string.label_follow_boat),
+            checked = params.followBoatCamera,
+            testTag = "switch_follow_boat",
+            onCheckedChange = { onToggleFollowBoat() }
+        )
+        val vesselTons = BoatHullProfile.specFor(params.vesselType).displayTonsAt1x * params.boatWeightScale
+        val tonsText = when {
+            vesselTons >= 1000f -> "${"%,.0f".format(vesselTons)} t"
+            vesselTons >= 50f -> "${"%.0f".format(vesselTons)} t"
+            else -> "${"%.1f".format(vesselTons)} t"
+        }
+        ParamSliderRow(
+            label = stringResource(R.string.label_boat_weight),
+            valueText = tonsText,
+            value = params.boatWeightScale,
+            range = 0.5f..3.0f,
+            testTag = "slider_boat_weight",
+            onValueChange = { v -> onUpdateParams { it.copy(boatWeightScale = v) } }
+        )
+        ParamSliderRow(
+            label = stringResource(R.string.label_boat_engine_power),
+            valueText = "${(params.boatEnginePower * 100).roundToInt()}%",
+            value = params.boatEnginePower,
+            range = 0.6f..4.0f,
+            testTag = "slider_boat_engine_power",
+            onValueChange = { v -> onUpdateParams { it.copy(boatEnginePower = v) } }
         )
         ToggleRow(
             label = stringResource(R.string.label_spray),

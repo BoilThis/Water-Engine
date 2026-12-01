@@ -15,6 +15,8 @@ object FluidPostShaders {
         "BLOOM_EXTRACT_FRAG" to BLOOM_EXTRACT_FRAG,
         "BLOOM_BLUR_FRAG" to BLOOM_BLUR_FRAG,
         "BLOOM_COMPOSITE_FRAG" to BLOOM_COMPOSITE_FRAG,
+        "CREPUSCULAR_RAYS_FRAG" to CREPUSCULAR_RAYS_FRAG,
+        "CREPUSCULAR_ADD_FRAG" to CREPUSCULAR_ADD_FRAG,
         "UNDERWATER_POST_FRAG" to UNDERWATER_POST_FRAG,
         "SSFR_DEPTH_VERT" to SSFR_DEPTH_VERT,
         "SSFR_DEPTH_FRAG" to SSFR_DEPTH_FRAG,
@@ -128,6 +130,88 @@ object FluidPostShaders {
     """
 
     /**
+     * Quarter-resolution screen-space radial volumetric crepuscular sunbeams (god rays)
+     * streaming through cloud gaps and behind coastal cliffs, palms, and vessel hulls.
+     */
+    const val CREPUSCULAR_RAYS_FRAG = """#version 300 es
+        precision highp float;
+        precision highp int;
+        in vec2 vUv;
+        out vec4 fragColor;
+
+        uniform sampler2D uMainColorTex;
+        uniform sampler2D uSceneDepthTex;
+        uniform int uHasDepth;
+        uniform vec2 uSunScreenPos;
+        uniform float uSunInFront;
+        uniform float uSunElev;
+        uniform float uHaze;
+        uniform float uCloudCoverage;
+        uniform float uStormFactor;
+        uniform vec3 uRayTint;
+
+        void main() {
+            float elevVis = smoothstep(-0.08, 0.14, uSunElev);
+            float stormFade = 1.0 - uStormFactor * 0.72;
+            float baseWeight = uSunInFront * elevVis * stormFade * clamp(uHaze, 0.0, 1.0);
+            if (baseWeight <= 0.01) {
+                fragColor = vec4(0.0, 0.0, 0.0, 1.0);
+                return;
+            }
+
+            vec2 toPixel = vUv - uSunScreenPos;
+            float sunDist = length(toPixel);
+            vec2 deltaUv = toPixel * (0.90 / 16.0);
+            float dither = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));
+            vec2 coord = vUv - deltaUv * dither;
+
+            float decay = 1.0;
+            vec3 accum = vec3(0.0);
+            for (int i = 0; i < 16; i++) {
+                coord -= deltaUv;
+                if (coord.x < 0.001 || coord.x > 0.999 || coord.y < 0.001 || coord.y > 0.999) {
+                    decay *= 0.90;
+                    continue;
+                }
+                vec3 sampleCol = texture(uMainColorTex, coord).rgb;
+                float lum = dot(sampleCol, vec3(0.2126, 0.7152, 0.0722));
+                float skyOcc = 1.0;
+                if (uHasDepth == 1) {
+                    float depthVal = texture(uSceneDepthTex, coord).r;
+                    skyOcc = smoothstep(0.995, 0.9996, depthVal);
+                }
+                // Highlight bright sunlit sky breaks while blocking dense cloud undersides & terrain
+                float emitter = smoothstep(0.46, 0.92, lum) * skyOcc;
+                accum += sampleCol * emitter * decay;
+                decay *= 0.90;
+            }
+
+            float radialFalloff = exp(-sunDist * 1.35);
+            float cloudBeamFocus = 0.30 + 0.70 * smoothstep(0.08, 0.55, uCloudCoverage);
+            vec3 shafts = (accum / 16.0) * uRayTint * baseWeight * radialFalloff * cloudBeamFocus * 0.68;
+            fragColor = vec4(clamp(shafts, 0.0, 0.85), 1.0);
+        }
+    """
+
+    /**
+     * Additive pass compositing quarter-res crepuscular god rays into targets.mainFbo.
+     */
+    const val CREPUSCULAR_ADD_FRAG = """#version 300 es
+        precision highp float;
+        precision highp int;
+        in vec2 vUv;
+        out vec4 fragColor;
+
+        uniform sampler2D uSourceTex;
+        uniform float uIntensity;
+
+        void main() {
+            vec3 rays = texture(uSourceTex, vUv).rgb * uIntensity;
+            fragColor = vec4(rays, 1.0);
+        }
+    """
+
+    /**
      * Fullscreen underwater post-processing pass:
      * - Volumetric animated sun shafts (god rays) when submerged
      * - Deep turquoise underwater depth tint & floating marine motes
@@ -137,6 +221,7 @@ object FluidPostShaders {
     val UNDERWATER_POST_FRAG = """#version 300 es
         precision highp float;
         precision highp int;
+        precision highp sampler2DShadow;
         in vec2 vUv;
         out vec4 fragColor;
 
@@ -149,8 +234,28 @@ object FluidPostShaders {
         uniform float uWaterClarity;
         uniform float uStormFactor;
         uniform vec2 uSunScreenPos;
+        uniform mat4 uInvViewProj;
+        uniform vec3 uCamPos;
+        uniform vec3 uSunDir;
+        uniform sampler2D uNormTex0;
+        uniform float uTileL0;
+        uniform sampler2DShadow uShadowMap;
+        uniform mat4 uLightViewProj;
+        uniform int uHasShadowMap;
+        uniform int uRaySteps;
 
         ${ShaderLibrary.GLSL_NOISE_COMMON}
+
+        float evalShadowPoint(vec3 worldPos) {
+            if (uHasShadowMap == 0) return 1.0;
+            vec4 lc = uLightViewProj * vec4(worldPos, 1.0);
+            vec3 proj = (lc.xyz / max(lc.w, 0.0001)) * 0.5 + 0.5;
+            if (proj.x <= 0.002 || proj.x >= 0.998 || proj.y <= 0.002 || proj.y >= 0.998 || proj.z >= 0.999) {
+                return 1.0;
+            }
+            float vis = texture(uShadowMap, vec3(proj.xy, proj.z - 0.0022));
+            return mix(0.08, 1.0, vis);
+        }
 
         void main() {
             vec3 addCol = vec3(0.0);
@@ -180,19 +285,47 @@ object FluidPostShaders {
                 tintCol = mix(deepTint, shallowTint, uWaterClarity * (1.0 - uStormFactor * 0.48) * (1.0 - depthGrad * 0.55));
                 tintAlpha = belowMask * (0.18 + 0.19 * depthGrad);
 
-                // Dual-frequency shimmering volumetric sun shafts (god rays) streaming through Snell's Window
-                vec2 toSun = vUv - uSunScreenPos;
-                float rayAngle = atan(toSun.y, toSun.x);
-                float waveShimmer = sin(vUv.x * 16.0 + uTime * 1.4) * 0.16;
-                float shaft1 = sin(rayAngle * 15.0 + uTime * 0.85 + waveShimmer) * 0.5 + 0.5;
-                float shaft2 = sin(rayAngle * 31.0 - uTime * 1.30 + 1.4) * 0.5 + 0.5;
-                float shaft3 = sin(rayAngle * 48.0 + uTime * 1.85 + 2.9) * 0.5 + 0.5;
-                float shaftPattern = pow(max(shaft1 * 0.52 + shaft2 * 0.32 + shaft3 * 0.16, 0.0001), 2.35);
-                float topFade = smoothstep(0.04, 0.92, vUv.y);
-                float radialFalloff = exp(-length(toSun * vec2(1.0, 0.72)) * 0.82);
-                float rayBeam = shaftPattern * topFade * radialFalloff;
-                vec3 rayTint = mix(vec3(0.22, 0.86, 0.92), vec3(0.84, 0.98, 1.0), topFade);
-                addCol += rayTint * rayBeam * uGodRaysIntensity * (1.0 - uStormFactor * 0.68) * belowMask * 0.54;
+                // 3D World-Space Volumetric Underwater God Rays driven by live FFT wave focusing & sun shadow occlusion
+                vec3 sunDir = normalize(uSunDir);
+                if (uGodRaysIntensity > 0.01 && sunDir.y > 0.02) {
+                    vec2 ndc = vUv * 2.0 - 1.0;
+                    vec4 farW = uInvViewProj * vec4(ndc, 1.0, 1.0);
+                    vec3 rayDir = normalize(farW.xyz / max(farW.w, 0.0001) - uCamPos);
+                    // Henyey-Greenstein forward scattering phase peaking smoothly toward the refracted sun cone
+                    float cosTheta = clamp(dot(rayDir, sunDir), -1.0, 1.0);
+                    float g = 0.54;
+                    float hg = (1.0 - g * g) / max(4.0 * 3.14159 * pow(max(1.0 + g * g - 2.0 * g * cosTheta, 0.05), 1.5), 0.02);
+                    float phaseBoost = clamp(0.32 + hg * 1.45, 0.25, 2.2);
+
+                    int steps = clamp(uRaySteps, 3, 10);
+                    float maxDist = 20.0;
+                    float stepLen = maxDist / float(steps);
+                    float dither = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));
+                    float accum = 0.0;
+                    float invSunY = 1.0 / max(sunDir.y, 0.20);
+
+                    for (int s = 0; s < 10; s++) {
+                        if (s >= steps) break;
+                        float t = (float(s) + 0.35 + dither * 0.65) * stepLen;
+                        vec3 p = uCamPos + rayDir * t;
+                        if (p.y >= 0.05) continue;
+                        float subDepth = max(-p.y, 0.04);
+                        // Project sample upward along sun ray to water surface to sample live FFT wave focusing lens
+                        vec2 surfXZ = p.xz + sunDir.xz * (subDepth * invSunY);
+                        vec4 n0 = texture(uNormTex0, surfXZ / max(uTileL0, 1.0));
+                        vec2 slope = (n0.rg * 2.0 - 1.0) * 1.85;
+                        // Converging wave slopes focus sunlight into luminous volumetric curtains
+                        float focus = causticPattern(surfXZ * 0.42 + slope * clamp(subDepth * 0.16, 0.04, 0.72), uTime * 0.92);
+                        float shadowVis = evalShadowPoint(p);
+                        float depthAtten = exp(-subDepth * (0.16 / max(uWaterClarity, 0.25))) * exp(-t * 0.068);
+                        accum += focus * shadowVis * depthAtten;
+                    }
+
+                    float volShaft = (accum / float(steps)) * phaseBoost;
+                    float topFade = smoothstep(0.04, 0.90, vUv.y);
+                    vec3 rayTint = mix(vec3(0.16, 0.82, 0.90), vec3(0.86, 0.99, 1.0), clamp(topFade * 0.72 + cosTheta * 0.28, 0.0, 1.0));
+                    addCol += rayTint * volShaft * uGodRaysIntensity * (1.0 - uStormFactor * 0.68) * belowMask * 0.82;
+                }
 
                 // Two parallax layers of rising underwater micro-bubbles & sunlit marine snow
                 vec2 sway1 = vec2(sin(uTime * 1.2 + vUv.y * 9.0) * 0.16, -uTime * 0.52);
@@ -204,8 +337,8 @@ object FluidPostShaders {
                     vec2 offset = vec2((fract(r1 * 19.7) - 0.5) * 0.48, (fract(r1 * 41.3) - 0.5) * 0.48);
                     float d1 = length(f1 - offset);
                     float rad = 0.07 + (r1 - 0.83) * 0.35;
-                    float rim = smoothstep(rad, rad * 0.65, d1) * smoothstep(rad * 0.15, rad * 0.85, d1);
-                    float glint = smoothstep(rad * 0.45, 0.0, length((f1 - offset) - vec2(-rad * 0.28, rad * 0.28)));
+                    float rim = (1.0 - smoothstep(rad * 0.65, rad, d1)) * smoothstep(rad * 0.15, rad * 0.85, d1);
+                    float glint = 1.0 - smoothstep(0.0, max(rad * 0.45, 0.001), length((f1 - offset) - vec2(-rad * 0.28, rad * 0.28)));
                     addCol += (vec3(0.55, 0.92, 0.98) * rim * 0.38 + vec3(0.92, 0.98, 1.0) * glint * 0.55) * belowMask;
                 }
 
@@ -216,7 +349,7 @@ object FluidPostShaders {
                 vec2 f2 = fract(bUv2) - 0.5;
                 float r2 = hash21(cell2 + vec2(31.7, 17.3));
                 if (r2 > 0.87) {
-                    float mGlow = smoothstep(0.15, 0.02, length(f2));
+                    float mGlow = 1.0 - smoothstep(0.02, 0.15, length(f2));
                     addCol += vec3(0.46, 0.86, 0.94) * mGlow * belowMask * 0.24;
                 }
             }
@@ -232,8 +365,8 @@ object FluidPostShaders {
                     vec2 dropPos = vec2((r - 0.83) * 1.4, (fract(r * 17.3) - 0.5) * 0.5);
                     vec2 d = (f - dropPos) * vec2(1.0, 0.68);
                     float dist = length(d);
-                    float dropRim = smoothstep(0.22, 0.14, dist) * smoothstep(0.05, 0.16, dist);
-                    float spec = smoothstep(0.09, 0.02, length(d - vec2(-0.04, 0.06)));
+                    float dropRim = (1.0 - smoothstep(0.14, 0.22, dist)) * smoothstep(0.05, 0.16, dist);
+                    float spec = 1.0 - smoothstep(0.02, 0.09, length(d - vec2(-0.04, 0.06)));
                     addCol += (vec3(0.72, 0.92, 1.0) * dropRim * 0.32 + vec3(1.0) * spec * 0.48) * uLensWetness;
                 }
             }
@@ -379,6 +512,7 @@ object FluidPostShaders {
     val SSFR_COMPOSITE_FRAG = """#version 300 es
         precision highp float;
         precision highp int;
+        precision highp sampler3D;
         in vec2 vUv;
         out vec4 fragColor;
 

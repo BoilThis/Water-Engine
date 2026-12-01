@@ -67,6 +67,9 @@ object ShaderLibrary {
     }
 
     fun allShaderSources(): List<Pair<String, String>> = listOf(
+        "SHADOW_VERT" to SHADOW_VERT,
+        "SHADOW_FOLIAGE_VERT" to SHADOW_FOLIAGE_VERT,
+        "SHADOW_FRAG" to SHADOW_FRAG,
         "SKY_VERT" to SKY_VERT,
         "SKY_FRAG" to SKY_FRAG,
         "SEABED_VERT" to SEABED_VERT,
@@ -82,8 +85,59 @@ object ShaderLibrary {
         "PARTICLE_VERT" to PARTICLE_VERT,
         "PARTICLE_FRAG" to PARTICLE_FRAG,
         "SPRAY_BILLBOARD_VERT" to SPRAY_BILLBOARD_VERT,
-        "SPRAY_BILLBOARD_FRAG" to SPRAY_BILLBOARD_FRAG
+        "SPRAY_BILLBOARD_FRAG" to SPRAY_BILLBOARD_FRAG,
+        "SPRAY_SHEET_VERT" to SPRAY_SHEET_VERT,
+        "SPRAY_SHEET_FRAG" to SPRAY_SHEET_FRAG
     ) + FluidPostShaders.allShaderSources()
+
+    // =========================================================================
+    // 0. DIRECTIONAL SUN SHADOW MAP PASS SHADERS (Depth-Only 24-Bit FBO)
+    // =========================================================================
+    const val SHADOW_VERT = """#version 300 es
+        precision highp float;
+        precision highp int;
+        layout(location = 0) in vec3 aPos;
+        uniform mat4 uModel;
+        uniform mat4 uLightViewProj;
+        void main() {
+            gl_Position = uLightViewProj * uModel * vec4(aPos, 1.0);
+        }
+    """
+
+    const val SHADOW_FOLIAGE_VERT = """#version 300 es
+        precision highp float;
+        precision highp int;
+        layout(location = 0) in vec3 aPos;
+        uniform mat4 uModel;
+        uniform mat4 uLightViewProj;
+        uniform float uTime;
+        uniform vec2 uWindDir;
+        uniform float uWindSpeed;
+        uniform float uPhaseOffset;
+        uniform float uSwayRefHeight;
+        void main() {
+            vec3 local = aPos;
+            float refH = max(uSwayRefHeight, 0.45);
+            float heightFactor = clamp(local.y / refH, 0.0, 1.35);
+            float ampScale = (refH < 1.2) ? 0.42 : 1.0;
+            float swayAmt = heightFactor * heightFactor * (0.08 + uWindSpeed * 0.014) * ampScale;
+            float gustSpeed = (refH < 1.2) ? (2.6 + uWindSpeed * 0.14) : (1.8 + uWindSpeed * 0.08);
+            float gust = sin(uTime * gustSpeed + uPhaseOffset + local.x * 0.8)
+                       + 0.35 * sin(uTime * (gustSpeed * 2.1) + local.z * 1.5 + uPhaseOffset);
+            vec4 world = uModel * vec4(local, 1.0);
+            world.x += uWindDir.x * swayAmt * (0.55 + gust * 0.45);
+            world.z += uWindDir.y * swayAmt * (0.55 + gust * 0.45);
+            world.y -= abs(swayAmt * gust) * 0.12;
+            gl_Position = uLightViewProj * world;
+        }
+    """
+
+    const val SHADOW_FRAG = """#version 300 es
+        precision highp float;
+        precision highp int;
+        void main() {
+        }
+    """
 
     internal const val GLSL_TONEMAP_COMMON = """
         vec3 acesToneMap(vec3 x) {
@@ -93,48 +147,68 @@ object ShaderLibrary {
         }
     """
 
-    internal const val GLSL_SKY_COMMON = """
-        vec3 computeSkyColor(vec3 dir, vec3 sunDir, float stormFactor) {
-            float up = clamp(dir.y, 0.0001, 1.0);
-            float sunElev = clamp(sunDir.y, 0.05, 1.0);
-            float sunsetFactor = (1.0 - smoothstep(0.08, 0.34, sunElev)) * (1.0 - stormFactor * 0.75);
+    internal const val GLSL_SHADOW_COMMON = """
+        uniform sampler2DShadow uShadowMap;
+        uniform mat4 uLightViewProj;
+        uniform float uShadowTexelSize;
+        uniform int uShadowPcfTaps;
+        uniform int uHasShadowMap;
 
-            // Vivid sunlit azure day sky transitioning to cinematic indigo-apricot Golden Hour sunset
-            vec3 dayZenith = vec3(0.06, 0.36, 0.82);
-            vec3 goldenZenith = vec3(0.05, 0.13, 0.36);
-            vec3 clearZenith = mix(dayZenith, goldenZenith, sunsetFactor);
-
-            vec3 dayHorizon = vec3(0.50, 0.78, 0.98);
-            vec3 goldenHorizon = vec3(1.00, 0.50, 0.24);
-            vec3 clearHorizon = mix(dayHorizon, goldenHorizon, sunsetFactor);
-
-            vec3 stormZenith = vec3(0.07, 0.12, 0.18);
-            vec3 stormHorizon = vec3(0.24, 0.32, 0.40);
-
-            vec3 zenith = mix(clearZenith, stormZenith, stormFactor);
-            vec3 horizon = mix(clearHorizon, stormHorizon, stormFactor);
-
-            vec3 col = mix(horizon, zenith, pow(up, mix(0.48, 0.38, sunsetFactor)));
-
-            // Warm rose-gold sunset band hugging the low horizon
-            if (sunsetFactor > 0.01) {
-                float horizonBand = exp(-up * 6.5) * sunsetFactor;
-                col += vec3(0.42, 0.16, 0.07) * horizonBand;
+        float sampleSunShadowRaw(vec3 worldPos, vec3 N, vec3 L) {
+            if (uHasShadowMap == 0 || L.y < 0.03) return 1.0;
+            float ndl = max(dot(N, L), 0.0);
+            vec3 biasedPos = worldPos + N * (0.030 + 0.065 * (1.0 - ndl));
+            vec4 lightClip = uLightViewProj * vec4(biasedPos, 1.0);
+            vec3 proj = (lightClip.xyz / max(lightClip.w, 0.0001)) * 0.5 + 0.5;
+            if (proj.x <= 0.002 || proj.x >= 0.998 || proj.y <= 0.002 || proj.y >= 0.998 || proj.z >= 0.999) {
+                return 1.0;
             }
+            float edgeX = smoothstep(0.002, 0.07, proj.x) * (1.0 - smoothstep(0.93, 0.998, proj.x));
+            float edgeY = smoothstep(0.002, 0.07, proj.y) * (1.0 - smoothstep(0.93, 0.998, proj.y));
+            float frustumFade = edgeX * edgeY;
+            float bias = max(0.0011 * (1.0 - ndl), 0.00035);
+            float refZ = proj.z - bias;
 
-            float sunDot = max(dot(dir, sunDir), 0.0001);
-            vec3 sunTint = mix(vec3(1.0, 0.97, 0.88), vec3(1.0, 0.56, 0.24), sunsetFactor);
-            float mieGlow = pow(sunDot, mix(7.0, 4.5, sunsetFactor)) * (mix(0.28, 0.58, sunsetFactor) * (1.0 - stormFactor * 0.75));
-            float halo = pow(sunDot, 22.0) * (mix(0.48, 0.88, sunsetFactor) * (1.0 - stormFactor * 0.78));
-            float disc = smoothstep(0.9982, 0.9995, sunDot) * (mix(2.10, 3.20, sunsetFactor) * (1.0 - stormFactor * 0.88));
-            col += sunTint * (mieGlow + halo + disc);
+            // Per-pixel interleaved gradient noise angle rotates Poisson PCF disk for smooth penumbras
+            float angle = 6.2831853 * fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));
+            float ca = cos(angle);
+            float sa = sin(angle);
+            mat2 rot = mat2(ca, -sa, sa, ca);
 
-            // Crisp horizon mist (subdued so ocean reflections stay rich)
-            float haze = exp(-up * 9.5);
-            col = mix(col, horizon * 1.04, haze * mix(0.18, 0.28, sunsetFactor));
-            return col;
+            float vis = 0.0;
+            if (uShadowPcfTaps <= 4) {
+                float r = uShadowTexelSize * 1.45;
+                vis += texture(uShadowMap, vec3(proj.xy + rot * vec2(-0.62, -0.32) * r, refZ));
+                vis += texture(uShadowMap, vec3(proj.xy + rot * vec2( 0.72, -0.40) * r, refZ));
+                vis += texture(uShadowMap, vec3(proj.xy + rot * vec2(-0.38,  0.76) * r, refZ));
+                vis += texture(uShadowMap, vec3(proj.xy + rot * vec2( 0.54,  0.66) * r, refZ));
+                vis *= 0.25;
+            } else if (uShadowPcfTaps <= 6) {
+                float r = uShadowTexelSize * 1.75;
+                vis += texture(uShadowMap, vec3(proj.xy + rot * vec2( 0.28,  0.14) * r, refZ));
+                vis += texture(uShadowMap, vec3(proj.xy + rot * vec2(-0.56,  0.22) * r, refZ));
+                vis += texture(uShadowMap, vec3(proj.xy + rot * vec2( 0.16, -0.68) * r, refZ));
+                vis += texture(uShadowMap, vec3(proj.xy + rot * vec2( 0.78,  0.34) * r, refZ));
+                vis += texture(uShadowMap, vec3(proj.xy + rot * vec2(-0.74, -0.58) * r, refZ));
+                vis += texture(uShadowMap, vec3(proj.xy + rot * vec2(-0.18,  0.90) * r, refZ));
+                vis *= (1.0 / 6.0);
+            } else {
+                float r = uShadowTexelSize * 2.05;
+                vis += texture(uShadowMap, vec3(proj.xy + rot * vec2( 0.22,  0.12) * r, refZ));
+                vis += texture(uShadowMap, vec3(proj.xy + rot * vec2(-0.44,  0.26) * r, refZ));
+                vis += texture(uShadowMap, vec3(proj.xy + rot * vec2( 0.18, -0.56) * r, refZ));
+                vis += texture(uShadowMap, vec3(proj.xy + rot * vec2( 0.64,  0.22) * r, refZ));
+                vis += texture(uShadowMap, vec3(proj.xy + rot * vec2(-0.62, -0.44) * r, refZ));
+                vis += texture(uShadowMap, vec3(proj.xy + rot * vec2(-0.14,  0.78) * r, refZ));
+                vis += texture(uShadowMap, vec3(proj.xy + rot * vec2( 0.74, -0.58) * r, refZ));
+                vis += texture(uShadowMap, vec3(proj.xy + rot * vec2(-0.84,  0.38) * r, refZ));
+                vis *= 0.125;
+            }
+            return mix(1.0, vis, frustumFade);
         }
     """
+
+    internal const val GLSL_SKY_COMMON = VolumetricSkyAssets.GLSL_ATMOS_COMMON
 
     internal const val GLSL_NOISE_COMMON = """
         float hash21(vec2 p) {
@@ -167,14 +241,38 @@ object ShaderLibrary {
             return v;
         }
 
+        // Cellular Voronoi caustic ridge web (optical focusing filaments & bright nodal vertices)
+        float voronoiCausticLayer(vec2 uv, float t) {
+            vec2 n = floor(uv);
+            vec2 f = fract(uv);
+            float d1 = 8.0;
+            float d2 = 8.0;
+            for (int j = -1; j <= 1; j++) {
+                for (int i = -1; i <= 1; i++) {
+                    vec2 g = vec2(float(i), float(j));
+                    vec2 cell = n + g;
+                    float hA = hash21(cell);
+                    float hB = hash21(cell + vec2(31.7, 17.3));
+                    vec2 o = 0.5 + 0.36 * vec2(sin(t * 0.92 + hA * 6.2831), cos(t * 0.86 + hB * 6.2831));
+                    vec2 r = g + o - f;
+                    float d = dot(r, r);
+                    if (d < d1) {
+                        d2 = d1;
+                        d1 = d;
+                    } else if (d < d2) {
+                        d2 = d;
+                    }
+                }
+            }
+            float border = sqrt(d2) - sqrt(d1);
+            return pow(clamp(1.0 - border * 1.45, 0.0001, 1.0), 4.2);
+        }
+
         float causticPattern(vec2 uv, float t) {
-            vec2 p1 = uv * 1.15 + vec2(t * 0.24, t * 0.16);
-            vec2 p2 = uv * 1.48 - vec2(t * 0.19, -t * 0.22);
-            float n1 = abs(sin(p1.x + sin(p1.y * 1.3 + t * 0.8)) * cos(p1.y + cos(p1.x * 1.1 - t * 0.6)));
-            float n2 = abs(sin(p2.x - cos(p2.y * 1.2 - t * 0.7)) * cos(p2.y + sin(p2.x * 1.4 + t * 0.9)));
-            float ridge1 = pow(clamp(1.0 - n1, 0.0001, 1.0), 3.6);
-            float ridge2 = pow(clamp(1.0 - n2, 0.0001, 1.0), 3.6);
-            return clamp((ridge1 + ridge2) * 0.85, 0.0, 1.4);
+            float c1 = voronoiCausticLayer(uv * 0.82 + vec2(t * 0.14, t * 0.09), t * 1.05);
+            mat2 rot = mat2(0.80, -0.60, 0.60, 0.80);
+            float c2 = voronoiCausticLayer((rot * uv) * 1.18 - vec2(t * 0.11, -t * 0.13), t * 1.28 + 1.7);
+            return clamp(c1 * 0.72 + c2 * 0.58 + c1 * c2 * 0.55, 0.0, 1.65);
         }
 
         // Exact seabed bathymetry matching Kotlin WaterSurfaceField.getSeabedHeight 1:1.
@@ -182,26 +280,64 @@ object ShaderLibrary {
             if (mode == 0) {
                 return -14.5 + 1.4 * sin(xz.x * 0.08) * cos(xz.y * 0.07);
             }
-            vec2 shelfD = vec2(xz.x / 24.0, (xz.y + 8.5) / 17.5);
-            float reefShelf = 8.4 * exp(-dot(shelfD, shelfD));
+            vec2 shelfD = vec2(xz.x / 76.0, (xz.y + 24.0) / 54.0);
+            float reefShelf = 8.0 * exp(-dot(shelfD, shelfD));
 
-            vec2 mainD = vec2(xz.x / 13.8, (xz.y + 15.8) / 6.2);
-            float mainIsland = 5.4 * exp(-dot(mainD, mainD));
+            vec2 beachD = vec2(xz.x / 54.0, (xz.y + 26.0) / 24.0);
+            float beachSlope = 3.85 * exp(-dot(beachD, beachD));
 
-            vec2 leftD = vec2((xz.x + 11.2) / 6.6, (xz.y + 9.2) / 5.4);
-            float leftHeadland = 3.1 * exp(-dot(leftD, leftD));
+            vec2 mainD = vec2(xz.x / 36.0, (xz.y + 44.0) / 16.5);
+            float mainIsland = 5.40 * exp(-dot(mainD, mainD));
 
-            vec2 rightD = vec2((xz.x - 11.4) / 6.4, (xz.y + 8.6) / 5.2);
-            float rightHeadland = 3.25 * exp(-dot(rightD, rightD));
+            vec2 leftD = vec2((xz.x + 38.0) / 19.0, (xz.y + 17.0) / 14.0);
+            float leftHeadland = 3.60 * exp(-dot(leftD, leftD));
 
-            vec2 bayD = vec2(xz.x / 7.8, (xz.y + 6.8) / 5.8);
-            float bayCarve = 2.55 * exp(-dot(bayD, bayD));
+            vec2 rightD = vec2((xz.x - 39.0) / 18.5, (xz.y + 16.0) / 14.0);
+            float rightHeadland = 3.75 * exp(-dot(rightD, rightD));
 
-            vec2 barD = vec2((xz.x - 1.2) / 9.5, (xz.y - 0.5) / 4.2);
-            float sandbar = 1.05 * exp(-dot(barD, barD));
+            vec2 bayD = vec2(xz.x / 19.0, (xz.y + 8.0) / 10.0);
+            float bayCarve = 1.15 * exp(-dot(bayD, bayD));
 
-            float microSand = 0.08 * sin(xz.x * 0.85 + xz.y * 0.55) * cos(xz.y * 0.7);
-            return -10.8 + reefShelf + mainIsland + leftHeadland + rightHeadland - bayCarve + sandbar + microSand;
+            vec2 barD = vec2((xz.x - 3.0) / 20.0, (xz.y - 2.5) / 7.5);
+            float sandbar = 0.70 * exp(-dot(barD, barD));
+
+            float wx = xz.x + 55.0;
+            float wz = xz.y - 16.0;
+            float wu = wx * 0.8988 + wz * 0.4384;
+            float wv = -wx * 0.4384 + wz * 0.8988;
+            float wWarp = 1.65 * sin(wu * 0.24 + 0.7) * cos(wv * 0.29 - 0.5) + 0.95 * sin(wx * 0.37 - wz * 0.31);
+            vec2 wApronD = vec2((wu + wWarp * 0.55) / 21.5, (wv - wWarp * 0.45) / 14.5);
+            float westApron = 5.6 * exp(-dot(wApronD, wApronD));
+            vec2 wSpineD = vec2((wu - 1.2) / 13.8, (wv + 1.8 - 1.4 * sin(wu * 0.14)) / 6.2);
+            float westSpine = 6.4 * exp(-dot(wSpineD, wSpineD));
+            vec2 wSpurD = vec2((wu - 9.8) / 7.2, (wv - 4.2) / 5.4);
+            float westSpur = 4.9 * exp(-dot(wSpurD, wSpurD));
+            vec2 wPeakD = vec2((wu + 6.5) / 5.6, (wv + 2.8) / 4.8);
+            float westPeak = 3.2 * exp(-dot(wPeakD, wPeakD));
+            vec2 wCoveD = vec2((wu - 3.2) / 6.8, (wv + 5.6) / 4.6);
+            float westCoveCarve = 3.4 * exp(-dot(wCoveD, wCoveD));
+            float westIslet = westApron + westSpine + westSpur + westPeak - westCoveCarve;
+
+            float ex = xz.x - 59.0;
+            float ez = xz.y - 11.0;
+            float eu = ex * 0.8480 - ez * 0.5299;
+            float ev = ex * 0.5299 + ez * 0.8480;
+            float eWarp = 1.55 * cos(eu * 0.23 - 0.4) * sin(ev * 0.27 + 0.8) + 0.90 * cos(ex * 0.34 + ez * 0.29);
+            vec2 eApronD = vec2((eu + eWarp * 0.50) / 20.0, (ev - eWarp * 0.45) / 13.8);
+            float eastApron = 5.4 * exp(-dot(eApronD, eApronD));
+            vec2 eSpineD = vec2((eu + 1.5) / 13.0, (ev - 1.5 + 1.2 * cos(eu * 0.15)) / 5.8);
+            float eastSpine = 5.9 * exp(-dot(eSpineD, eSpineD));
+            vec2 eSpurD = vec2((eu + 9.2) / 6.8, (ev + 4.4) / 5.2);
+            float eastSpur = 4.6 * exp(-dot(eSpurD, eSpurD));
+            vec2 ePeakD = vec2((eu - 6.8) / 5.8, (ev - 2.4) / 4.6);
+            float eastPeak = 2.9 * exp(-dot(ePeakD, ePeakD));
+            vec2 eCoveD = vec2((eu + 2.6) / 6.4, (ev + 5.2) / 4.5);
+            float eastCoveCarve = 3.2 * exp(-dot(eCoveD, eCoveD));
+            float eastIslet = eastApron + eastSpine + eastSpur + eastPeak - eastCoveCarve;
+
+            float duneUndul = 0.20 * sin(xz.x * 0.14 + 0.6) * cos(xz.y * 0.16 - 0.4);
+            float microSand = 0.05 * sin(xz.x * 0.85 + xz.y * 0.55) * cos(xz.y * 0.7);
+            return -9.6 + reefShelf + beachSlope + mainIsland + leftHeadland + rightHeadland - bayCarve + sandbar + westIslet + eastIslet + duneUndul + microSand;
         }
     """
 
@@ -222,6 +358,7 @@ object ShaderLibrary {
     val SKY_FRAG = """#version 300 es
         precision highp float;
         precision highp int;
+        precision highp sampler3D;
         in vec2 vNdc;
         out vec4 fragColor;
 
@@ -231,55 +368,50 @@ object ShaderLibrary {
         uniform float uTime;
         uniform float uStormFactor;
         uniform float uCloudCoverage;
+        uniform sampler3D uCloudVolTex;
+        uniform int uCloudSteps;
+        uniform int uCloudType;
+        uniform float uCloudAltitude;
+        uniform float uAtmosphereHaze;
+        uniform vec2 uWindDir;
+        uniform float uWindSpeed;
 
         $GLSL_TONEMAP_COMMON
         $GLSL_NOISE_COMMON
         $GLSL_SKY_COMMON
+        ${VolumetricSkyAssets.GLSL_VOLUMETRIC_CLOUDS_COMMON}
 
         void main() {
             vec4 farClip = uInvViewProj * vec4(vNdc, 1.0, 1.0);
             vec3 worldFar = farClip.xyz / farClip.w;
             vec3 dir = normalize(worldFar - uCamPos);
-            vec3 L = normalize(uSunDir);
+            vec3 sunDir = normalize(uSunDir);
+            vec2 windDir = (length(uWindDir) > 0.001) ? normalize(uWindDir) : vec2(0.0, 1.0);
 
-            vec3 sky = computeSkyColor(dir, L, uStormFactor);
+            vec3 sky = computeAtmosphereSky(dir, sunDir, uStormFactor, uAtmosphereHaze, uTime, true);
 
-            // Fast 2-layer sunlit cumulus deck + high wispy cirrus veil (~7 noise taps total)
-            float effCover = clamp(mix(uCloudCoverage, 0.90, uStormFactor * 0.65), 0.04, 0.95);
-            if (dir.y > 0.015 && effCover > 0.06) {
-                float horizonFade = smoothstep(0.015, 0.24, dir.y);
-                float sunDot = max(dot(dir, L), 0.0);
-                float silverLining = pow(max(sunDot, 0.0001), 10.0) * (1.0 - uStormFactor * 0.65);
-
-                vec3 litTop = mix(vec3(1.0, 0.99, 0.96), vec3(0.46, 0.52, 0.58), uStormFactor);
-                vec3 shadowBase = mix(vec3(0.40, 0.55, 0.76), vec3(0.17, 0.21, 0.28), uStormFactor);
-                vec3 sunRim = mix(vec3(1.0, 0.76, 0.46), vec3(1.0, 0.98, 0.90), smoothstep(0.08, 0.42, L.y));
-
-                // Layer 1: High-altitude wispy cirrus veil
-                vec2 cirrusUv = (dir.xz / (dir.y + 0.28)) * vec2(0.55, 1.35) + vec2(uTime * 0.004, uTime * 0.002);
-                float cirrusN = valueNoise(cirrusUv * 2.4) * 0.65 + valueNoise(cirrusUv * 5.2 + vec2(3.1, 1.7)) * 0.35;
-                float cirrusMask = smoothstep(0.58, 0.86, cirrusN) * 0.26 * (1.0 - uStormFactor * 0.5) * horizonFade;
-                sky = mix(sky, mix(litTop, sunRim, 0.32), cirrusMask);
-
-                // Layer 2: Crisp sunlit maritime cumulus deck with sculpted self-shadowing
-                vec2 uv = (dir.xz / (dir.y + 0.16)) * 0.95 + vec2(uTime * 0.011, uTime * 0.005);
-                float thresh = 0.70 - effCover * 0.36;
-                float nMain = fbm2(uv * 1.50);
-                float density = smoothstep(thresh, thresh + 0.24, nMain);
-
-                if (density > 0.01) {
-                    vec2 sunUv = uv * 1.50 + L.xz * 0.26;
-                    float nSun = valueNoise(sunUv) * 0.65 + valueNoise(sunUv * 2.2 + vec2(7.3, 4.1)) * 0.35;
-                    float sunOcc = smoothstep(thresh - 0.05, thresh + 0.26, nSun);
-                    float lightAmt = clamp(0.88 - sunOcc * 0.62 + (1.0 - density) * 0.16, 0.06, 1.0);
-
-                    vec3 cloudCol = mix(shadowBase, litTop, lightAmt)
-                        + sunRim * silverLining * (1.0 - density * 0.48) * 0.65;
-                    float cloudAlpha = density * (0.86 + uStormFactor * 0.10) * horizonFade;
-                    sky = mix(sky, cloudCol, clamp(cloudAlpha, 0.0, 0.96));
-                }
-            } else if (dir.y <= 0.015) {
-                sky = mix(sky, vec3(0.01, 0.06, 0.15), smoothstep(0.015, -0.18, dir.y));
+            if (dir.y > 0.002) {
+                vec4 cloudRes = evalVolumetricClouds(
+                    dir,
+                    uCamPos.xz,
+                    sunDir,
+                    uCloudType,
+                    uCloudCoverage,
+                    uCloudAltitude,
+                    uAtmosphereHaze,
+                    uStormFactor,
+                    windDir,
+                    uWindSpeed,
+                    uTime,
+                    uCloudSteps,
+                    gl_FragCoord.xy,
+                    uCloudVolTex
+                );
+                sky = sky * cloudRes.a + cloudRes.rgb;
+            } else {
+                vec3 abyss = mix(vec3(0.004, 0.012, 0.032), vec3(0.01, 0.06, 0.15), getDayFactor(sunDir));
+                float abyssMix = 1.0 - smoothstep(-0.55, -0.28, dir.y);
+                sky = mix(sky, abyss, abyssMix);
             }
 
             fragColor = vec4(acesToneMap(sky * 1.12), 1.0);
@@ -309,6 +441,8 @@ object ShaderLibrary {
     val SEABED_FRAG = """#version 300 es
         precision highp float;
         precision highp int;
+        precision highp sampler2DShadow;
+        precision highp sampler3D;
         in vec3 vWorldPos;
         in vec3 vNormal;
         out vec4 fragColor;
@@ -322,42 +456,113 @@ object ShaderLibrary {
         uniform vec4 uShadowCasters[8];
         uniform int uShadowCount;
         uniform sampler2D uNormTex0;
+        uniform sampler2D uNormTex1;
+        uniform sampler2D uDispTex0;
+        uniform sampler2D uSwashTex;
+        uniform int uHasCoastalSwash;
         uniform float uTileL0;
+        uniform float uTileL1;
+        uniform float uWaveHeight;
         uniform int uClipMode;        // 1 = clip submerged geometry below y = -0.08 during planar reflection pass
         uniform int uCameraUnderwater;
+        uniform sampler3D uCloudVolTex;
+        uniform int uCloudType;
+        uniform float uCloudCoverage;
+        uniform float uCloudAltitude;
+        uniform float uAtmosphereHaze;
+        uniform int uCloudShadowsEnabled;
+        uniform vec2 uWindDir;
+        uniform float uWindSpeed;
 
         $GLSL_TONEMAP_COMMON
+        $GLSL_SHADOW_COMMON
         $GLSL_NOISE_COMMON
         $GLSL_SKY_COMMON
+
+        // Procedural cellular beach pebbles: returns vec3(mask, toneSeed, edgeShade)
+        vec3 evalBeachPebbles(vec2 xz, float scale) {
+            vec2 p = xz * scale;
+            vec2 n = floor(p);
+            vec2 f = fract(p);
+            float minDist = 8.0;
+            float secondDist = 8.0;
+            float cellId = 0.0;
+            for (int j = -1; j <= 1; j++) {
+                for (int i = -1; i <= 1; i++) {
+                    vec2 g = vec2(float(i), float(j));
+                    vec2 cell = n + g;
+                    float hA = hash21(cell);
+                    float hB = hash21(cell + vec2(37.2, 19.7));
+                    vec2 o = vec2(0.18, 0.18) + vec2(hA, hB) * 0.64;
+                    vec2 r = g + o - f;
+                    float d = dot(r, r);
+                    if (d < minDist) {
+                        secondDist = minDist;
+                        minDist = d;
+                        cellId = hA;
+                    } else if (d < secondDist) {
+                        secondDist = d;
+                    }
+                }
+            }
+            float edge = sqrt(secondDist) - sqrt(minDist);
+            float presence = step(0.42, hash21(n + vec2(cellId * 11.3, 5.1)));
+            float pebbleMask = smoothstep(0.05, 0.17, edge) * (1.0 - smoothstep(0.16, 0.34, minDist)) * presence;
+            float dome = clamp(1.0 - minDist * 2.8, 0.25, 1.0);
+            return vec3(pebbleMask, cellId, dome);
+        }
 
         void main() {
             if (uClipMode == 1 && vWorldPos.y < -0.08) discard;
 
             vec3 N = normalize(vNormal);
-            vec3 L = normalize(uSunDir);
+            vec3 sunDir = normalize(uSunDir);
+            vec3 L = getCelestialLightDir(sunDir);
             vec3 V = normalize(uCamPos - vWorldPos);
+            vec2 windDir = (length(uWindDir) > 0.001) ? normalize(uWindDir) : vec2(0.0, 1.0);
 
-            float grain = fbm2(vWorldPos.xz * 1.25);
+            float grain = fbm2(vWorldPos.xz * 1.15);
             float detail = valueNoise(vWorldPos.xz * 4.5);
-            float microDetail = valueNoise(vWorldPos.xz * 11.0);
-            float rippleSand = sin(vWorldPos.x * 2.4 + vWorldPos.z * 1.8 + grain * 2.2) * 0.5 + 0.5;
+            float microDetail = valueNoise(vWorldPos.xz * 12.5);
+            float rippleSand = sin(vWorldPos.x * 2.1 + vWorldPos.z * 1.55 + grain * 2.4) * 0.5 + 0.5;
+            float windDriftSand = fbm2(vWorldPos.xz * vec2(0.45, 1.15));
 
-            // Rich multi-biome tropical island terrain: coral beach sand, stratified basalt cliffs, lush greenery
-            vec3 drySand = mix(vec3(0.92, 0.82, 0.62), vec3(0.79, 0.68, 0.49), grain * 0.65 + rippleSand * 0.25);
+            // Multi-biome tropical island: wind-rippled coral sand, shingle pebble bands, volcanic basalt outcrops & lush highland grass
+            vec3 warmSand = mix(vec3(0.93, 0.84, 0.65), vec3(0.80, 0.69, 0.50), grain * 0.55 + rippleSand * 0.22 + windDriftSand * 0.23);
+            warmSand *= (0.94 + 0.06 * microDetail);
             float strata = sin(vWorldPos.y * 8.5 + grain * 3.8) * 0.5 + 0.5;
-            vec3 basaltCliff = mix(vec3(0.18, 0.20, 0.21), vec3(0.35, 0.34, 0.31), strata * 0.65 + detail * 0.35);
+            vec3 basaltCliff = mix(vec3(0.18, 0.20, 0.21), vec3(0.36, 0.35, 0.32), strata * 0.65 + detail * 0.35);
             basaltCliff *= (0.78 + 0.22 * microDetail);
-            vec3 tropicalGrass = mix(vec3(0.13, 0.40, 0.16), vec3(0.28, 0.56, 0.20), grain * 0.7 + detail * 0.3);
+            vec3 duneTurf = mix(vec3(0.24, 0.44, 0.19), vec3(0.14, 0.38, 0.15), smoothstep(1.8, 3.6, vWorldPos.y));
+            vec3 tropicalGrass = mix(duneTurf, vec3(0.30, 0.56, 0.21), grain * 0.65 + detail * 0.35);
 
-            float vegMask = smoothstep(0.96, 1.74, vWorldPos.y + (grain - 0.5) * 0.45) * smoothstep(0.66, 0.86, N.y);
-            float rockMask = smoothstep(0.52, 0.76, 1.0 - N.y) * smoothstep(0.24, 0.98, vWorldPos.y);
+            float vegMask = smoothstep(1.38, 2.38, vWorldPos.y + (grain - 0.5) * 0.52) * smoothstep(0.62, 0.86, N.y);
+            float rockMask = smoothstep(0.46, 0.74, 1.0 - N.y) * smoothstep(0.35, 1.35, vWorldPos.y);
 
-            vec3 albedo = mix(drySand, tropicalGrass, clamp(vegMask, 0.0, 1.0));
+            vec3 albedo = mix(warmSand, tropicalGrass, clamp(vegMask, 0.0, 1.0));
             albedo = mix(albedo, basaltCliff, clamp(rockMask, 0.0, 1.0));
+
+            // Scattered coastal beach pebbles & tide-line shingle clusters on gentle sand slopes
+            float pebblePresence = 0.0;
+            float pebbleDome = 0.0;
+            if (uClipMode == 0 && vWorldPos.y > -0.65 && vWorldPos.y < 2.15 && rockMask < 0.45) {
+                float shingleCluster = smoothstep(0.40, 0.72, fbm2(vWorldPos.xz * 0.55 + vec2(3.4, -1.8)));
+                float bandFade = smoothstep(-0.65, -0.05, vWorldPos.y) * (1.0 - smoothstep(1.25, 2.15, vWorldPos.y));
+                vec3 pMed = evalBeachPebbles(vWorldPos.xz, 3.6);
+                vec3 pSmall = evalBeachPebbles(vWorldPos.xz + vec2(5.2, -3.1), 8.2);
+                float pMask = max(pMed.x, pSmall.x * 0.85) * shingleCluster * bandFade * (1.0 - vegMask * 0.8);
+                float pSeed = (pMed.x >= pSmall.x) ? pMed.y : pSmall.y;
+                pebbleDome = (pMed.x >= pSmall.x) ? pMed.z : pSmall.z;
+                vec3 pCol = mix(vec3(0.36, 0.34, 0.32), vec3(0.68, 0.61, 0.50), pSeed);
+                pCol = mix(pCol, vec3(0.48, 0.38, 0.32), smoothstep(0.65, 0.92, pSeed));
+                pCol *= (0.76 + 0.24 * pebbleDome);
+                albedo = mix(albedo, pCol, clamp(pMask * 0.92, 0.0, 1.0));
+                pebblePresence = clamp(pMask, 0.0, 1.0);
+            }
 
             // Underwater coral reef clusters & dark seagrass beds visible through clear Snell refraction
             float depth = max(0.0, -vWorldPos.y);
-            if (depth > 0.25) {
+            if (uClipMode == 0 && depth > 0.25) {
                 float reefPatch = fbm2(vWorldPos.xz * 0.36 + vec2(4.2, -2.7));
                 float coralHeads = smoothstep(0.56, 0.76, reefPatch) * smoothstep(0.32, 1.15, depth) * (1.0 - smoothstep(3.8, 6.2, depth));
                 float coralVar = valueNoise(vWorldPos.xz * 3.2);
@@ -372,33 +577,94 @@ object ShaderLibrary {
                 albedo = mix(albedo, coralCol, clamp(coralHeads * 0.82, 0.0, 1.0));
             }
 
-            // Dual-phase surging/receding wet-sand shoreline band (darkened wet sand + mirror-gloss film)
-            float swashA = 0.20 * sin(uTime * 1.45 + vWorldPos.x * 0.28);
-            float swashB = 0.11 * sin(uTime * 2.35 - vWorldPos.x * 0.42 + 1.4);
-            float wetLimit = 0.72 + max(swashA, swashB) + (grain - 0.5) * 0.14;
-            float wetFactor = (1.0 - smoothstep(-0.08, wetLimit, vWorldPos.y)) * (1.0 - vegMask);
-            float slickFilm = (1.0 - smoothstep(-0.04, wetLimit * 0.68, vWorldPos.y)) * (1.0 - vegMask);
-            albedo *= mix(1.0, 0.50, wetFactor);
+            // Live FFT Wave-Synced Shoreline Wet Sand (advances with incoming wave crests & drains cleanly with glossy sheen)
+            float sbDx = getSeabedHeight(vWorldPos.xz + vec2(0.45, 0.0), 1) - vWorldPos.y;
+            float sbDz = getSeabedHeight(vWorldPos.xz + vec2(0.0, 0.45), 1) - vWorldPos.y;
+            vec2 shoreOutward = normalize(-vec2(sbDx, sbDz) + vec2(1e-5, 0.0));
+            float windFacing = dot(shoreOutward, -windDir);
+            float windExposure = mix(0.28, 1.22, smoothstep(-0.65, 0.75, windFacing));
+            vec2 bayVec = (vWorldPos.xz - vec2(0.0, -14.0)) / vec2(22.0, 14.0);
+            float shelterFactor = 1.0 - exp(-dot(bayVec, bayVec)) * 0.52;
+            float seaEnergy = clamp(uWaveHeight * 0.62 + uWindSpeed * 0.032 + uStormFactor * 0.45, 0.07, 1.38);
+            float localSurf = clamp(seaEnergy * windExposure * shelterFactor, 0.05, 1.45);
 
-            float sunsetTint = (1.0 - smoothstep(0.08, 0.34, L.y)) * (1.0 - uStormFactor * 0.75);
-            float diff = max(dot(N, L), 0.0);
-            vec3 ambient = mix(vec3(0.28, 0.36, 0.46), vec3(0.14, 0.18, 0.22), uStormFactor);
-            vec3 sunColor = mix(mix(vec3(1.0, 0.94, 0.84), vec3(1.0, 0.62, 0.34), sunsetTint), vec3(0.55, 0.60, 0.68), uStormFactor);
+            vec2 seaProbeA = (vWorldPos.xz + shoreOutward * 2.4) / max(uTileL0, 1.0);
+            vec2 seaProbeB = (vWorldPos.xz + shoreOutward * 4.2) / max(uTileL0, 1.0);
+            float fftH0 = (textureLod(uDispTex0, seaProbeA, 0.0).g * 2.0 - 1.0) * 3.2;
+            float fftH1 = (textureLod(uDispTex0, seaProbeB, 0.0).g * 2.0 - 1.0) * 3.2;
+            float incomingWave = max(fftH0, fftH1 * 0.85) * (0.25 + 0.75 * clamp(uWaveHeight, 0.1, 1.8));
 
-            vec3 color = albedo * (ambient + sunColor * diff * 0.98);
+            vec2 windFlow = windDir * (uTime * (0.14 + uWindSpeed * 0.015));
+            float setGroupA = valueNoise(vWorldPos.xz * 0.12 - windFlow);
+            float setGroupB = valueNoise(vWorldPos.xz * 0.27 + vec2(4.1, -2.7) - windFlow * 1.35);
+            float setWarp = (setGroupA * 2.9 + setGroupB * 1.65) - 2.2;
+            float setEnvelope = smoothstep(0.24, 0.76, setGroupA * 0.65 + setGroupB * 0.35);
+            float surfSpeed = 1.15 + localSurf * 1.15;
+            float swashSurge = sin(uTime * surfSpeed - setWarp - max(vWorldPos.y, 0.0) * 2.2) * 0.5 + 0.5;
+            float swashRecede = sin(uTime * (surfSpeed * 0.78) + setWarp * 0.65 + 1.4) * 0.5 + 0.5;
 
-            // Wet sand glossy sky & sun reflection above water
-            if (vWorldPos.y > -0.08 && wetFactor > 0.02) {
-                vec3 H = normalize(L + V);
-                float wetSpec = pow(max(dot(N, H), 0.0001), 76.0) * wetFactor * (1.0 - uStormFactor * 0.68);
-                float wetFresnel = pow(max(1.0 - max(dot(N, V), 0.0), 0.0001), 3.4);
-                vec3 wetSky = computeSkyColor(reflect(-V, N), L, uStormFactor);
-                color = mix(color, wetSky * 0.86, slickFilm * wetFresnel * 0.46 * (1.0 - uStormFactor * 0.45));
-                color += sunColor * wetSpec * 0.65;
+            float instantRunup = max(0.06, 0.12 + localSurf * 0.34 + incomingWave * 0.44 + swashSurge * setEnvelope * (0.16 + localSurf * 0.26));
+            float wetHighWater = max(instantRunup + 0.10, 0.28 + localSurf * 0.52 + max(swashSurge, swashRecede * 0.85) * 0.24);
+            float wetFactor = (1.0 - smoothstep(-0.08, wetHighWater + (grain - 0.5) * 0.12, vWorldPos.y)) * (1.0 - vegMask);
+            float slickFilm = (1.0 - smoothstep(-0.04, instantRunup + 0.09 + (grain - 0.5) * 0.06, vWorldPos.y)) * (1.0 - vegMask);
+
+            // Couple real-time dynamic swash drying hysteresis & live swash sheet when inside coastal domain
+            if (uHasCoastalSwash == 1) {
+                vec2 swashUv = vec2((vWorldPos.x + 96.0) / 192.0, (vWorldPos.z + 80.0) / 136.0);
+                if (swashUv.x > 0.01 && swashUv.x < 0.99 && swashUv.y > 0.01 && swashUv.y < 0.99) {
+                    vec4 sw = texture(uSwashTex, swashUv);
+                    wetFactor = clamp(max(wetFactor, sw.b * (1.0 - vegMask)), 0.0, 1.0);
+                    slickFilm = clamp(max(slickFilm, smoothstep(0.04, 0.36, sw.r) * (1.0 - vegMask)), 0.0, 1.0);
+                }
             }
 
-            // Underwater live FFT-warped chromatic caustics + floating hull shadow occlusion
-            if (depth > 0.01) {
+            // Analytical micro-normal perturbation (wind-blown sand ripples, pebble dome bevels & basalt rock strata)
+            float camDist = length(vWorldPos - uCamPos);
+            float microBumpFade = 1.0 - smoothstep(18.0, 72.0, camDist);
+            if (microBumpFade > 0.01) {
+                float rPhase = vWorldPos.x * 2.1 + vWorldPos.z * 1.55 + grain * 2.4;
+                vec2 sandRippleN = vec2(cos(rPhase) * 2.1, cos(rPhase) * 1.55) * 0.042 * (1.0 - vegMask) * (1.0 - rockMask) * (1.0 - slickFilm * 0.65);
+                vec2 pebbleN = vec2(sin(vWorldPos.x * 18.0 + pebbleDome * 6.0), cos(vWorldPos.z * 18.0 - pebbleDome * 6.0)) * pebblePresence * 0.16;
+                float rockStrataSlope = cos(vWorldPos.y * 8.5 + grain * 3.8) * 0.24 * rockMask;
+                N = normalize(N + vec3(sandRippleN.x + pebbleN.x + rockStrataSlope * 0.5, 0.0, sandRippleN.y + pebbleN.y + rockStrataSlope * 0.4) * microBumpFade);
+            }
+
+            // Saturated wet sand darkens & warms subtly; slick water film enhances pebble contrast too
+            vec3 wetSandTint = albedo * vec3(0.49, 0.45, 0.40);
+            albedo = mix(albedo, wetSandTint, wetFactor);
+
+            float cloudVis = sampleCloudShadow(
+                vWorldPos, sunDir, uCloudType, uCloudCoverage, uCloudAltitude,
+                windDir, uWindSpeed, uTime, uStormFactor, uCloudShadowsEnabled, uCloudVolTex
+            );
+            float sunShadowRaw = sampleSunShadowRaw(vWorldPos, N, L);
+            float directSunVis = cloudVis * mix(0.24, 1.0, sunShadowRaw);
+            float diff = max(dot(N, L), 0.0);
+            vec3 ambient = getCelestialAmbient(sunDir, uStormFactor, clamp(N.y * 0.5 + 0.5, 0.0, 1.0));
+            vec3 sunColor = getCelestialLightColor(sunDir, uStormFactor);
+
+            vec3 color = albedo * (ambient + sunColor * diff * 0.98 * directSunVis);
+
+            // Wet sand glossy sky & sun/moon reflection sheen + crisp dry quartz sand micro-glint
+            if (vWorldPos.y > -0.08) {
+                vec3 H = normalize(L + V);
+                if (wetFactor > 0.02) {
+                    float filmNoise = 0.85 + 0.15 * sin(vWorldPos.x * 5.0 - uTime * 2.0 + vWorldPos.z * 3.5);
+                    float wetPow = mix(42.0, 118.0, clamp(slickFilm + pebblePresence * 0.35, 0.0, 1.0));
+                    float wetSpec = pow(max(dot(N, H), 0.0001), wetPow) * wetFactor * (0.45 + 0.85 * slickFilm) * filmNoise * (1.0 - uStormFactor * 0.68) * cloudVis * sunShadowRaw;
+                    float wetFresnel = pow(max(1.0 - max(dot(N, V), 0.0), 0.0001), 3.2);
+                    vec3 wetSky = computeAtmosphereSky(reflect(-V, N), sunDir, uStormFactor, uAtmosphereHaze, uTime, false);
+                    color = mix(color, wetSky * 0.88, slickFilm * wetFresnel * 0.52 * (1.0 - uStormFactor * 0.45));
+                    color += sunColor * wetSpec * 0.72;
+                }
+                if (vegMask < 0.3 && wetFactor < 0.4) {
+                    float quartzSparkle = pow(valueNoise(vWorldPos.xz * 26.0), 7.0) * (1.0 - vegMask) * (1.0 - wetFactor);
+                    color += sunColor * quartzSparkle * diff * cloudVis * sunShadowRaw * 0.22;
+                }
+            }
+
+            // Underwater live 2-cascade FFT-warped cellular Voronoi chromatic caustics + directional sun shadow occlusion
+            if (uClipMode == 0 && depth > 0.01) {
                 float hullShadow = 1.0;
                 for (int i = 0; i < 8; i++) {
                     if (i >= uShadowCount) break;
@@ -408,44 +674,53 @@ object ShaderLibrary {
                     float occ = smoothstep(sc.z * 0.35, sc.z * 1.35, d);
                     hullShadow = min(hullShadow, mix(0.26, 1.0, occ));
                 }
+                float totalUnderShadow = min(hullShadow, mix(0.12, 1.0, sunShadowRaw));
 
-                // Warp seafloor caustics directly with the overhead live FFT swell normals
-                vec4 surfN = texture(uNormTex0, vWorldPos.xz / max(uTileL0, 1.0));
-                vec2 surfSlope = (surfN.rg * 2.0 - 1.0) * 1.5;
-                vec2 caustUv = vWorldPos.xz * 0.56 + L.xz * depth * 0.26 + surfSlope * clamp(depth * 0.24, 0.04, 1.15);
+                // Warp Voronoi seafloor caustics with BOTH Cascade 0 swell & Cascade 1 mid-chop normals
+                vec4 surfN0 = texture(uNormTex0, vWorldPos.xz / max(uTileL0, 1.0));
+                vec4 surfN1 = texture(uNormTex1, vWorldPos.xz / max(uTileL1, 1.0));
+                vec2 surfSlope = (surfN0.rg * 2.0 - 1.0) * 1.45 + (surfN1.rg * 2.0 - 1.0) * 0.55;
+                vec2 caustUv = vWorldPos.xz * 0.58 + L.xz * depth * 0.26 + surfSlope * clamp(depth * 0.24, 0.04, 1.15);
 
-                // Dual-scale RGB chromatic dispersion caustics (sharp emerald/cyan/gold prism edges)
-                vec2 dispOff = vec2(0.036, 0.018) * (1.0 + depth * 0.08);
+                // Dual-scale RGB chromatic dispersion Voronoi caustics (sharp emerald/cyan/gold prism edges)
+                vec2 dispOff = vec2(0.040, 0.020) * (1.0 + depth * 0.09);
                 float cR = causticPattern(caustUv + dispOff, uTime * 1.05);
                 float cG = causticPattern(caustUv, uTime * 1.05);
                 float cB = causticPattern(caustUv - dispOff, uTime * 1.05);
-                float cFine = causticPattern(caustUv * 1.85 - surfSlope * 0.25, uTime * 1.25) * smoothstep(5.5, 0.3, depth);
-                vec3 caustics = vec3(cR, cG, cB) + vec3(0.85, 0.96, 1.05) * cFine * 0.38;
+                float cFine = causticPattern(caustUv * 1.85 - surfSlope * 0.25, uTime * 1.25) * (1.0 - smoothstep(0.3, 5.5, depth));
+                vec3 caustics = vec3(cR, cG, cB) + vec3(0.85, 0.96, 1.05) * cFine * 0.36;
 
-                float depthFade = exp(-depth * (0.20 / max(uWaterClarity, 0.2)));
-                float shallowBoost = smoothstep(0.02, 0.26, depth);
-                color += caustics * sunColor * uCausticIntensity * depthFade * shallowBoost * hullShadow * 0.92;
+                float depthFade = exp(-depth * (0.19 / max(uWaterClarity, 0.2)));
+                float shallowBoost = smoothstep(0.02, 0.24, depth);
+                color += caustics * sunColor * uCausticIntensity * depthFade * shallowBoost * totalUnderShadow * cloudVis * 0.96;
                 color *= mix(0.54, 1.0, hullShadow);
             }
 
             // Cohesive fog: Beer-Lambert exponential underwater depth fog when submerged, else horizon sky fog
-            float camDist = length(vWorldPos - uCamPos);
+            float dayF = getDayFactor(sunDir);
+            float seabedExp = 1.15;
             if (uCameraUnderwater == 1) {
                 float uFog = 1.0 - exp(-camDist * (0.072 / max(uWaterClarity, 0.24)));
-                vec3 underFogCol = mix(vec3(0.008, 0.14, 0.26), vec3(0.015, 0.28, 0.38), clamp(uWaterClarity * 0.85, 0.0, 1.0));
+                vec3 underFogCol = mix(vec3(0.008, 0.14, 0.26), vec3(0.015, 0.28, 0.38), clamp(uWaterClarity * 0.85, 0.0, 1.0)) * mix(0.24, 1.0, dayF);
                 color = mix(color, underFogCol, clamp(uFog, 0.0, 0.95));
             } else {
-                float fogAmt = 1.0 - exp(-pow(max(camDist * 0.0068, 0.0001), 2.0));
-                vec3 skyHorizon = computeSkyColor(normalize(vec3(vWorldPos.x - uCamPos.x, 0.03, vWorldPos.z - uCamPos.z)), L, uStormFactor);
-                color = mix(color, skyHorizon, clamp(fogAmt, 0.0, 1.0));
+                vec3 viewToPixel = normalize(vWorldPos - uCamPos);
+                vec3 horizDir = normalize(vec3(viewToPixel.x, max(viewToPixel.y, 0.0002), viewToPixel.z));
+                float altFogLift = max(uCamPos.y - 18.0, 0.0) * 1.35;
+                float fogDist = max(camDist - (40.0 + altFogLift), 0.0);
+                float fogRate = mix(0.0040, 0.0058, clamp(uAtmosphereHaze, 0.0, 1.0)) * (1.0 + uStormFactor * 0.22);
+                float fogAmt = clamp(1.0 - exp(-pow(fogDist * fogRate, 1.80)), 0.0, 1.0);
+                vec3 skyHorizon = computeAtmosphereSky(horizDir, sunDir, uStormFactor, uAtmosphereHaze, uTime, false);
+                color = mix(color, skyHorizon, fogAmt);
+                seabedExp = mix(1.15, 1.12, fogAmt);
             }
 
-            fragColor = vec4(acesToneMap(color * 1.15), 1.0);
+            fragColor = vec4(acesToneMap(color * seabedExp), 1.0);
         }
     """
 
     // =========================================================================
-    // 2B. WIND-SWAYING TROPICAL COCONUT PALM FOLIAGE SHADER
+    // 2B. WIND-SWAYING TROPICAL COCONUT PALM & DUNE GRASS FOLIAGE SHADER
     // =========================================================================
     const val FOLIAGE_VERT = """#version 300 es
         precision highp float;
@@ -459,6 +734,7 @@ object ShaderLibrary {
         uniform vec2 uWindDir;
         uniform float uWindSpeed;
         uniform float uPhaseOffset;
+        uniform float uSwayRefHeight;
 
         out vec3 vWorldPos;
         out vec3 vNormal;
@@ -466,10 +742,13 @@ object ShaderLibrary {
 
         void main() {
             vec3 local = aPos;
-            float heightFactor = clamp(local.y / 4.2, 0.0, 1.3);
-            float swayAmt = heightFactor * heightFactor * (0.08 + uWindSpeed * 0.014);
-            float gust = sin(uTime * (1.8 + uWindSpeed * 0.08) + uPhaseOffset + local.x * 0.6)
-                       + 0.35 * sin(uTime * 4.2 + local.z * 1.5 + uPhaseOffset);
+            float refH = max(uSwayRefHeight, 0.45);
+            float heightFactor = clamp(local.y / refH, 0.0, 1.35);
+            float ampScale = (refH < 1.2) ? 0.42 : 1.0;
+            float swayAmt = heightFactor * heightFactor * (0.08 + uWindSpeed * 0.014) * ampScale;
+            float gustSpeed = (refH < 1.2) ? (2.6 + uWindSpeed * 0.14) : (1.8 + uWindSpeed * 0.08);
+            float gust = sin(uTime * gustSpeed + uPhaseOffset + local.x * 0.8)
+                       + 0.35 * sin(uTime * (gustSpeed * 2.1) + local.z * 1.5 + uPhaseOffset);
             vec4 world = uModel * vec4(local, 1.0);
             world.x += uWindDir.x * swayAmt * (0.55 + gust * 0.45);
             world.z += uWindDir.y * swayAmt * (0.55 + gust * 0.45);
@@ -485,6 +764,8 @@ object ShaderLibrary {
     val FOLIAGE_FRAG = """#version 300 es
         precision highp float;
         precision highp int;
+        precision highp sampler2DShadow;
+        precision highp sampler3D;
         in vec3 vWorldPos;
         in vec3 vNormal;
         in float vHeight;
@@ -494,11 +775,21 @@ object ShaderLibrary {
         uniform vec3 uSunDir;
         uniform vec3 uBaseColor;
         uniform vec3 uTipColor;
-        uniform int uIsFrond;
+        uniform int uIsFrond; // 0 = palm trunk, 1 = palm fronds, 2 = coastal dune grass
         uniform float uStormFactor;
         uniform int uClipMode;
+        uniform float uTime;
+        uniform vec2 uWindDir;
+        uniform float uWindSpeed;
+        uniform sampler3D uCloudVolTex;
+        uniform int uCloudType;
+        uniform float uCloudCoverage;
+        uniform float uCloudAltitude;
+        uniform float uAtmosphereHaze;
+        uniform int uCloudShadowsEnabled;
 
         $GLSL_TONEMAP_COMMON
+        $GLSL_SHADOW_COMMON
         $GLSL_SKY_COMMON
 
         void main() {
@@ -506,38 +797,58 @@ object ShaderLibrary {
 
             vec3 N = normalize(vNormal);
             if (!gl_FrontFacing) N = -N;
-            vec3 L = normalize(uSunDir);
+            vec3 sunDir = normalize(uSunDir);
+            vec3 L = getCelestialLightDir(sunDir);
             vec3 V = normalize(uCamPos - vWorldPos);
+            vec2 windDir = (length(uWindDir) > 0.001) ? normalize(uWindDir) : vec2(0.0, 1.0);
 
-            float grad = (uIsFrond == 1)
-                ? clamp((vHeight - 2.6) / 2.2, 0.0, 1.0)
-                : clamp(vHeight / 4.1, 0.0, 1.0);
+            float grad;
+            if (uIsFrond == 1) {
+                grad = clamp((vHeight - 2.3) / 2.6, 0.0, 1.0);
+            } else if (uIsFrond == 2) {
+                grad = clamp(vHeight / 0.72, 0.0, 1.0);
+            } else {
+                grad = clamp(vHeight / 4.5, 0.0, 1.0);
+            }
             vec3 albedo = mix(uBaseColor, uTipColor, grad);
             if (uIsFrond == 0) {
-                // Organic palm bark ring striations
                 float ring = 0.86 + 0.14 * sin(vHeight * 14.0);
                 albedo *= ring;
             }
 
-            float sunsetTint = (1.0 - smoothstep(0.08, 0.34, L.y)) * (1.0 - uStormFactor * 0.75);
+            float cloudVis = sampleCloudShadow(
+                vWorldPos, sunDir, uCloudType, uCloudCoverage, uCloudAltitude,
+                windDir, uWindSpeed, uTime, uStormFactor, uCloudShadowsEnabled, uCloudVolTex
+            );
+            float sunShadowVis = mix(0.32, 1.0, sampleSunShadowRaw(vWorldPos, N, L));
+            float sunsetTint = (1.0 - smoothstep(0.06, 0.34, clamp(sunDir.y, -0.2, 1.0))) * (1.0 - uStormFactor * 0.75);
             float diff = max(dot(N, L), 0.0);
-            vec3 ambient = mix(vec3(0.24, 0.34, 0.42), vec3(0.12, 0.16, 0.20), uStormFactor);
-            vec3 sunCol = mix(mix(vec3(1.0, 0.94, 0.84), vec3(1.0, 0.58, 0.28), sunsetTint), vec3(0.55, 0.60, 0.66), uStormFactor);
-            vec3 col = albedo * (ambient + sunCol * diff * 0.96);
+            vec3 ambient = getCelestialAmbient(sunDir, uStormFactor, 0.65);
+            vec3 sunCol = getCelestialLightColor(sunDir, uStormFactor);
+            vec3 col = albedo * (ambient + sunCol * diff * 0.96 * cloudVis * sunShadowVis);
 
-            // Backlit leaf subsurface translucency on palm fronds (golden-rimmed at sunset)
-            if (uIsFrond == 1) {
+            // Backlit leaf subsurface translucency on palm fronds & coastal grass blades
+            if (uIsFrond >= 1) {
                 float backlit = pow(clamp(dot(V, -L), 0.0001, 1.0), 2.6);
-                vec3 leafSss = mix(vec3(0.28, 0.68, 0.16), vec3(0.86, 0.58, 0.16), sunsetTint);
-                col += leafSss * backlit * (1.0 - uStormFactor * 0.6) * 0.56;
+                vec3 leafSss = (uIsFrond == 2)
+                    ? mix(vec3(0.36, 0.56, 0.18), vec3(0.84, 0.62, 0.22), sunsetTint)
+                    : mix(vec3(0.28, 0.68, 0.16), vec3(0.86, 0.58, 0.16), sunsetTint);
+                leafSss *= mix(0.18, 1.0, getDayFactor(sunDir));
+                float sssStrength = (uIsFrond == 2) ? 0.34 : 0.56;
+                col += leafSss * backlit * (1.0 - uStormFactor * 0.6) * cloudVis * sunShadowVis * sssStrength;
             }
 
             float camDist = length(vWorldPos - uCamPos);
-            float fogAmt = 1.0 - exp(-pow(max(camDist * 0.0068, 0.0001), 2.0));
-            vec3 skyHorizon = computeSkyColor(normalize(vec3(vWorldPos.x - uCamPos.x, 0.03, vWorldPos.z - uCamPos.z)), L, uStormFactor);
-            col = mix(col, skyHorizon, clamp(fogAmt, 0.0, 1.0));
+            vec3 viewToPixel = normalize(vWorldPos - uCamPos);
+            vec3 horizDir = normalize(vec3(viewToPixel.x, max(viewToPixel.y, 0.0002), viewToPixel.z));
+            float altFogLift = max(uCamPos.y - 18.0, 0.0) * 1.35;
+            float fogDist = max(camDist - (40.0 + altFogLift), 0.0);
+            float fogRate = mix(0.0040, 0.0058, clamp(uAtmosphereHaze, 0.0, 1.0)) * (1.0 + uStormFactor * 0.22);
+            float fogAmt = clamp(1.0 - exp(-pow(fogDist * fogRate, 1.80)), 0.0, 1.0);
+            vec3 skyHorizon = computeAtmosphereSky(horizDir, sunDir, uStormFactor, uAtmosphereHaze, uTime, false);
+            col = mix(col, skyHorizon, fogAmt);
 
-            fragColor = vec4(acesToneMap(col * 1.15), 1.0);
+            fragColor = vec4(acesToneMap(col * mix(1.15, 1.12, fogAmt)), 1.0);
         }
     """
 
@@ -561,12 +872,21 @@ object ShaderLibrary {
         uniform float uTime;
         uniform int uMode;
         uniform vec3 uTileLengths; // (L0, L1, L2) in meters
+        uniform float uTileMacro;  // Cascade M macro deep-ocean swell tile length (meters)
         uniform vec2 uClipOrigin;
         uniform vec2 uFarFade;
-        uniform sampler2D uDispTex0; // RGBA: Dx, H, Dz, Fold (Cascade 0)
-        uniform sampler2D uNormTex1; // RGBA: Sx, Sz, Fold, H (Cascade 1)
-        uniform sampler2D uGpuHeightTex; // RGBA16F: R cascade0 height, G cascade1 height
+        uniform sampler2D uDispTex0;      // RGBA: Dx, H, Dz, Fold (Cascade 0)
+        uniform sampler2D uNormTex1;      // RGBA: Sx, Sz, Fold, H (Cascade 1)
+        uniform sampler2D uMacroDispTex;  // RGBA: H, Sx, Sz, SlopeMag (Cascade M 4th swell band)
+        uniform sampler2D uCoastalTex;    // RGBA: SDF, refrDirX, refrDirZ, shelter
+        uniform sampler2D uSwashTex;      // RGBA: swashElev, swashFoam, wetSand, breakerBore
+        uniform int uHasCoastalSwash;
+        uniform sampler2D uGpuHeightTex;  // RGBA16F: R cascade0 height, G cascade1 height
         uniform int uUseGpuHeight;
+        uniform sampler2D uWakeTex;
+        uniform vec2 uWakeOrigin;
+        uniform float uWakeWorldSize;
+        uniform int uUseWorldFields;
 
         out vec3 vWorldPos;
         out vec2 vBaseXZ;
@@ -575,7 +895,6 @@ object ShaderLibrary {
         out float vShoalAtten;
         out float vFarFade;
         out vec4 vReflClip;
-        out float vShoreBreak;
 
         $GLSL_NOISE_COMMON
 
@@ -585,9 +904,8 @@ object ShaderLibrary {
             float seabed = getSeabedHeight(baseXZ, uMode);
             float stillDepth = max(0.0, -seabed);
 
-            // Smooth coastal shoaling dampens open-sea swells cleanly toward the beach
-            float shoalAtten = (uMode == 1) ? (0.08 + 0.92 * smoothstep(0.0, 2.8, stillDepth)) : 1.0;
-            float radialDist = length(baseXZ);
+            // Smooth coastal shoaling dampens open-sea swells cleanly toward the beach without folding clipmap quads
+            float shoalAtten = (uMode == 1) ? (0.06 + 0.94 * smoothstep(0.0, 2.8, stillDepth)) : 1.0;
             float farFade = 1.0 - smoothstep(uFarFade.x, max(uFarFade.y, uFarFade.x + 1.0), length(local));
             float nearMidFade = 1.0 - smoothstep(14.0, 44.0, length(local));
 
@@ -598,6 +916,10 @@ object ShaderLibrary {
             float h0 = (d0.g * 2.0 - 1.0) * 3.2;
             float dz0 = (d0.b * 2.0 - 1.0) * 3.2;
 
+            // Cascade M (4th macro deep-ocean swell band) eliminates high-altitude aerial tiling
+            vec2 uvM = baseXZ / max(uTileMacro, 48.0);
+            float hM = (textureLod(uMacroDispTex, uvM, 0.0).r * 2.0 - 1.0) * 2.4;
+
             vec2 uv1 = baseXZ / uTileLengths.y;
             float h1Raw = (textureLod(uNormTex1, uv1, 0.0).a * 2.0 - 1.0) * 1.4;
             float h1 = h1Raw * nearMidFade * shoalAtten * 0.42;
@@ -606,33 +928,42 @@ object ShaderLibrary {
                 h1 = textureLod(uGpuHeightTex, uv1, 0.0).g * nearMidFade * shoalAtten * 0.42;
             }
 
-            // Subtract Tessendorf horizontal chop so wave crests pinch smoothly & troughs broaden
+            // Subtract soft-clamped Tessendorf horizontal chop so wave crests pinch smoothly without self-folding
             float swellScale = shoalAtten * farFade;
+            float horizScale = (uMode == 1) ? (swellScale * smoothstep(0.0, 2.0, stillDepth)) : swellScale;
+            vec2 rawChop = vec2(dx0, dz0) * horizScale;
+            float chopLen = length(rawChop);
+            float maxSafeChop = 1.15;
+            vec2 safeChop = (chopLen > 0.0001) ? rawChop * (maxSafeChop / (maxSafeChop + chopLen)) : vec2(0.0);
             vec3 pos;
-            pos.x = baseXZ.x - dx0 * swellScale;
-            pos.z = baseXZ.y - dz0 * swellScale;
-            pos.y = h0 * swellScale + h1;
+            pos.x = baseXZ.x - safeChop.x;
+            pos.z = baseXZ.y - safeChop.y;
+            pos.y = (h0 + hM * 0.36) * swellScale + h1;
 
-            // Bathymetry-refracted asymmetric forward-pitching shoreline breakers (Coastal Shore mode)
-            float shoreBreak = 0.0;
-            if (uMode == 1 && stillDepth > 0.04 && stillDepth < 3.6 && radialDist < 28.0) {
-                float sx = getSeabedHeight(baseXZ + vec2(0.45, 0.0), uMode) - seabed;
-                float sz = getSeabedHeight(baseXZ + vec2(0.0, 0.45), uMode) - seabed;
-                vec2 grad = vec2(sx, sz);
-                float gLen = length(grad);
-                vec2 shoreDir = (gLen > 0.001) ? (grad / gLen) : vec2(0.0, -1.0);
+            // Hybrid SDF-Refracted Peeling Shore Breakers & Thin Foreshore Swash Sheet
+            if (uMode == 1 && uHasCoastalSwash == 1) {
+                vec2 coastalUv = vec2((baseXZ.x + 96.0) / 192.0, (baseXZ.y + 80.0) / 136.0);
+                if (coastalUv.x > 0.01 && coastalUv.x < 0.99 && coastalUv.y > 0.01 && coastalUv.y < 0.99) {
+                    vec4 sw = textureLod(uSwashTex, coastalUv, 0.0);
+                    float boreLift = sw.a * 0.28 * farFade;
+                    float swashLift = sw.r * 0.38 * farFade * (1.0 - smoothstep(0.6, 3.2, stillDepth));
+                    pos.y += boreLift + swashLift;
+                }
+            } else if (uMode == 1 && stillDepth > 0.15 && stillDepth < 3.4) {
+                float shoalBand = smoothstep(0.15, 0.85, stillDepth) * (1.0 - smoothstep(1.45, 3.4, stillDepth));
+                float gentlePhase = stillDepth * 2.45 - uTime * 1.95;
+                pos.y += sin(gentlePhase) * 0.09 * shoalBand;
+            }
 
-                // Wave fronts bend naturally parallel to the crescent cove bathymetry contours
-                float breakerEnv = smoothstep(0.06, 0.72, stillDepth) * (1.0 - smoothstep(1.35, 3.45, stillDepth));
-                float shorePhase = stillDepth * 3.15 - uTime * 2.15 + sin(baseXZ.x * 0.24) * 0.75;
-                float asymWave = sin(shorePhase) + 0.36 * sin(2.0 * shorePhase - 0.55);
-                float crestLift = max(asymWave, -0.35) * 0.21 * breakerEnv;
-                float forwardPitch = (cos(shorePhase) + 0.40 * cos(2.0 * shorePhase - 0.55)) * 0.24 * breakerEnv;
-
-                pos.x += shoreDir.x * forwardPitch;
-                pos.z += shoreDir.y * forwardPitch;
-                pos.y += crestLift;
-                shoreBreak = smoothstep(0.42, 1.18, asymWave) * breakerEnv;
+            // Physical 3D hull-slicing wake displacement (bow pressure mound, hull displacement trough & spreading Kelvin waves!)
+            if (uUseWorldFields == 1) {
+                vec2 wakeUv = (pos.xz - uWakeOrigin) / max(uWakeWorldSize, 1.0);
+                if (wakeUv.x > 0.015 && wakeUv.x < 0.985 && wakeUv.y > 0.015 && wakeUv.y < 0.985) {
+                    float edgeX = smoothstep(0.015, 0.08, wakeUv.x) * (1.0 - smoothstep(0.92, 0.985, wakeUv.x));
+                    float edgeY = smoothstep(0.015, 0.08, wakeUv.y) * (1.0 - smoothstep(0.92, 0.985, wakeUv.y));
+                    float wakeH = (textureLod(uWakeTex, wakeUv, 0.0).r - 0.5) * 2.0;
+                    pos.y += wakeH * edgeX * edgeY * shoalAtten * farFade;
+                }
             }
 
             float dynamicDepth = pos.y - seabed;
@@ -643,7 +974,6 @@ object ShaderLibrary {
             vWaveElev = pos.y;
             vShoalAtten = shoalAtten;
             vFarFade = farFade;
-            vShoreBreak = shoreBreak;
             vReflClip = uReflViewProj * vec4(pos.x, 0.0, pos.z, 1.0);
 
             gl_Position = uViewProj * vec4(pos, 1.0);
@@ -653,6 +983,8 @@ object ShaderLibrary {
     val WATER_FRAG = """#version 300 es
         precision highp float;
         precision highp int;
+        precision highp sampler2DShadow;
+        precision highp sampler3D;
         in vec3 vWorldPos;
         in vec2 vBaseXZ;
         in float vDepth;
@@ -660,7 +992,6 @@ object ShaderLibrary {
         in float vShoalAtten;
         in float vFarFade;
         in vec4 vReflClip;
-        in float vShoreBreak;
 
         out vec4 fragColor;
 
@@ -679,25 +1010,33 @@ object ShaderLibrary {
         uniform float uSurfaceDetail;
         uniform vec2 uWindDir;
         uniform float uWindSpeed;
+        uniform float uWaveHeight;
+        uniform float uRainIntensity;
         uniform vec4 uRipples[24];
-        uniform vec4 uWakePoints[32];
-        uniform vec4 uWakeDirs[32];
+        uniform vec4 uWakePoints[56];
+        uniform vec4 uWakeDirs[56];
         uniform sampler2D uFoamTex;
         uniform sampler2D uWakeTex;
         uniform vec2 uFoamOrigin;
         uniform vec2 uWakeOrigin;
         uniform float uFoamWorldSize;
         uniform float uWakeWorldSize;
+        uniform float uWakeInvRes;
         uniform int uUseWorldFields;
         uniform int uColorMode;
         uniform vec3 uJerlovAbsorb;
         uniform int uSsrSteps;
         uniform mat4 uViewProj;
 
-        uniform sampler2D uNormTex0;  // 64x64 mipmapped Cascade 0 slopes + temporal persistent foam
-        uniform sampler2D uNormTex1;  // 64x64 mipmapped Cascade 1 mid-chop slopes + temporal foam
-        uniform sampler2D uMicroTexA; // 256x256 mipmapped 65,536-freq capillary normal + ridge A
-        uniform sampler2D uMicroTexB; // 256x256 mipmapped 65,536-freq capillary normal + ridge B
+        uniform sampler2D uNormTex0;      // 64x64 mipmapped Cascade 0 slopes + temporal persistent foam
+        uniform sampler2D uNormTex1;      // 64x64 mipmapped Cascade 1 mid-chop slopes + temporal foam
+        uniform sampler2D uMicroTexA;     // 256x256 mipmapped 65,536-freq capillary normal + ridge A
+        uniform sampler2D uMicroTexB;     // 256x256 mipmapped 65,536-freq capillary normal + ridge B
+        uniform sampler2D uMacroDispTex;  // 64x64 4th macro swell band (H, Sx, Sz, slopeMag)
+        uniform float uTileMacro;
+        uniform sampler2D uCoastalTex;    // 256x256 baked coastal SDF, refracted surf dir, bay shelter
+        uniform sampler2D uSwashTex;      // 128x128 dynamic swash sheet, swash foam, wet sand, breaker bore
+        uniform int uHasCoastalSwash;
 
         // Water Pro v4.5 Screen-Space Refraction, 24-Bit Depth & Real-Time Planar Reflections
         uniform sampler2D uSceneColorTex;
@@ -707,8 +1046,14 @@ object ShaderLibrary {
         uniform int uHasPlanarRefl;
         uniform vec2 uInvViewport;
         uniform vec2 uNearFar;
+        uniform sampler3D uCloudVolTex;
+        uniform int uCloudType;
+        uniform float uCloudAltitude;
+        uniform float uAtmosphereHaze;
+        uniform int uCloudShadowsEnabled;
 
         $GLSL_TONEMAP_COMMON
+        $GLSL_SHADOW_COMMON
         $GLSL_NOISE_COMMON
         $GLSL_SKY_COMMON
 
@@ -716,19 +1061,42 @@ object ShaderLibrary {
             return (nearP * farP) / max(farP - d * (farP - nearP), 0.0001);
         }
 
-        // Crisp 2-tap reflected azure sky + sculpted cumulus clouds matching SKY_FRAG
-        vec3 computeSkyWithClouds(vec3 dir, vec3 sunDir, float stormFactor, float cover, float t) {
-            vec3 sky = computeSkyColor(dir, sunDir, stormFactor);
-            float effCover = clamp(mix(cover, 0.90, stormFactor * 0.65), 0.04, 0.95);
-            if (dir.y > 0.02 && effCover > 0.08) {
-                vec2 uv = (dir.xz / (dir.y + 0.16)) * 0.95 + vec2(t * 0.011, t * 0.005);
-                float c = valueNoise(uv * 1.50) * 0.65 + valueNoise(uv * 3.15 + vec2(5.1, 2.7)) * 0.35;
-                float thresh = 0.68 - effCover * 0.36;
-                float mask = smoothstep(thresh, thresh + 0.25, c) * smoothstep(0.02, 0.22, dir.y);
-                vec3 cloudLit = mix(vec3(0.98, 0.98, 0.97), vec3(0.32, 0.36, 0.42), stormFactor);
-                sky = mix(sky, cloudLit, mask * 0.62);
+        // Synced atmospheric sky + 3D noise cloud reflection fallback for WATER_FRAG & Snell's window
+        vec3 computeSkyWithClouds(vec3 worldOrigin, vec3 dir, vec3 sunDir, float stormFactor, float cover, float t, bool includeCelestials) {
+            vec3 sky = computeAtmosphereSky(dir, sunDir, stormFactor, uAtmosphereHaze, t, includeCelestials);
+            if (uCloudType == 5 || dir.y <= 0.02) return sky;
+
+            float effCover = clamp(mix(cover, 0.88, stormFactor * 0.65), 0.0, 0.98);
+            if (uCloudType == 2) effCover = max(effCover, 0.64);
+            if (uCloudType == 4) effCover = max(effCover, 0.56);
+            if (effCover <= 0.04) return sky;
+
+            float cloudBaseY = mix(680.0, 1550.0, uCloudAltitude);
+            if (uCloudType == 3) cloudBaseY += 950.0;
+            vec2 hitXZ = worldOrigin.xz + dir.xz * ((cloudBaseY - worldOrigin.y) / max(dir.y, 0.06));
+            vec2 windDir = (length(uWindDir) > 0.001) ? normalize(uWindDir) : vec2(0.0, 1.0);
+            vec2 advect = windDir * (t * (0.008 + uWindSpeed * 0.0018));
+            vec2 uv = hitXZ / CLOUD_WORLD_SCALE + advect;
+
+            float n;
+            if (uCloudType == 3) {
+                vec2 windPerp = vec2(-windDir.y, windDir.x);
+                vec2 shearUv = vec2(dot(uv, windDir) * 0.65, dot(uv, windPerp) * 2.10);
+                n = textureLod(uCloudVolTex, vec3(shearUv * 1.45, 0.45), 0.0).a;
+            } else {
+                n = textureLod(uCloudVolTex, vec3(uv, 0.25 + uCloudAltitude * 0.35), 0.0).r;
             }
-            return sky;
+            float thresh = clamp(0.70 - effCover * 0.44, 0.14, 0.82);
+            if (uCloudType == 3) thresh += 0.08;
+            float mask = smoothstep(thresh, thresh + 0.26, n) * smoothstep(0.02, 0.22, dir.y);
+
+            float sunsetWarm = (1.0 - smoothstep(0.04, 0.34, clamp(sunDir.y, -0.2, 1.0))) * (1.0 - stormFactor * 0.75);
+            float nightF = getNightFactor(sunDir);
+            vec3 cloudLit = mix(vec3(0.98, 0.98, 0.97), vec3(0.98, 0.66, 0.40), sunsetWarm * 0.8);
+            cloudLit = mix(cloudLit, vec3(0.24, 0.32, 0.46), nightF);
+            cloudLit = mix(cloudLit, vec3(0.28, 0.33, 0.40), stormFactor * 0.82);
+            float alphaWeight = (uCloudType == 3) ? 0.34 : 0.72;
+            return mix(sky, cloudLit, mask * alphaWeight);
         }
 
         // Infinite-resolution 3-scale cellular bubble lace (zero pixel blocks at any zoom)
@@ -748,20 +1116,81 @@ object ShaderLibrary {
             return a2 / max(3.14159265 * denom * denom, 0.00008);
         }
 
-        void main() {
-            if (uMode == 1 && vDepth < -0.05) discard;
+        // Fast 2D hash for procedural multi-layer capillary raindrop ripples
+        vec3 rainHash32(vec2 p) {
+            vec3 p3 = fract(vec3(p.xyx) * vec3(0.1031, 0.1030, 0.0973));
+            p3 += dot(p3, p3.yxz + 33.33);
+            return fract((p3.xxy + p3.yzz) * p3.zyx);
+        }
 
-            vec3 L = normalize(uSunDir);
+        // Single hashed-grid octave of tiny, short-lived, foam-free capillary raindrop rings
+        vec2 evalRainOctave(vec2 xz, float cellSize, float t, float speedScale) {
+            vec2 gv = xz / cellSize;
+            vec2 id = floor(gv);
+            vec2 f = fract(gv);
+            vec3 h = rainHash32(id);
+            float cycleLen = 0.52 + h.z * 0.34;
+            float phase = fract(t * speedScale / cycleLen + h.z);
+            // Randomize drop center per cycle so consecutive drops never strike the exact same spot
+            float cycleId = floor(t * speedScale / cycleLen + h.z);
+            vec3 h2 = rainHash32(id + vec2(cycleId * 17.3, cycleId * 31.7));
+            vec2 dropCenter = vec2(0.18, 0.18) + h2.xy * 0.64;
+            vec2 diff = (f - dropCenter) * cellSize;
+            float dist = length(diff);
+            float maxRad = cellSize * 0.40;
+            if (dist > maxRad || dist < 0.003) return vec2(0.0);
+
+            float waveFront = phase * maxRad;
+            float d = dist - waveFront;
+            float env = exp(-d * d * 58.0) * pow(1.0 - phase, 1.65) * smoothstep(0.0, 0.07, phase);
+            float slopeMag = env * sin(d * 38.0) * 0.24;
+            return (diff / dist) * slopeMag;
+        }
+
+        vec2 computeCapillaryRainSlope(vec2 xz, float t, float intensity, float distFade) {
+            if (intensity <= 0.01 || distFade <= 0.01) return vec2(0.0);
+            float spd = 0.85 + intensity * 0.45;
+            vec2 s = evalRainOctave(xz, 1.45, t, spd);
+            s += evalRainOctave(xz + vec2(3.7, 5.1), 2.05, t + 0.31, spd * 0.92) * 0.85;
+            if (intensity > 0.35) {
+                s += evalRainOctave(xz - vec2(6.3, 2.9), 1.08, t + 0.67, spd * 1.12) * 0.72 * smoothstep(0.35, 0.85, intensity);
+            }
+            return s * clamp(intensity, 0.0, 1.0) * distFade;
+        }
+
+        void main() {
+            // Pixel-exact coastal shoreline depth eliminates coarse 2.2m clipmap sawtooth edges
+            float pixelDepth = vDepth;
+            float pixelSeabed = -14.5;
+            if (uMode == 1) {
+                pixelSeabed = getSeabedHeight(vWorldPos.xz, uMode);
+                pixelDepth = vWaveElev - pixelSeabed;
+                if (pixelDepth < -0.04) discard;
+            }
+
+            vec3 sunDir = normalize(uSunDir);
+            vec3 L = getCelestialLightDir(sunDir);
+            float dayF = getDayFactor(sunDir);
+            float cloudVis = sampleCloudShadow(
+                vWorldPos, sunDir, uCloudType, uCloudCoverage, uCloudAltitude,
+                uWindDir, uWindSpeed, uTime, uStormFactor, uCloudShadowsEnabled, uCloudVolTex
+            );
             vec3 V = normalize(uCamPos - vWorldPos);
             float camDist = length(vWorldPos - uCamPos);
             float midFade = 1.0 - smoothstep(34.0, 136.0, camDist);
             float microFade = 1.0 - smoothstep(18.0, 92.0, camDist);
             float fineFade = 1.0 - smoothstep(10.0, 52.0, camDist);
 
-            // 1. MULTI-CASCADE JONSWAP 2D FFT NORMALS & HORIZON ANTI-TILING (Mipmapped!)
+            // 1. MULTI-CASCADE (4-BAND) JONSWAP 2D FFT NORMALS & HORIZON ANTI-TILING (Mipmapped!)
+            float farSlopeFloor = mix(0.32, 1.0, vFarFade);
             vec4 n0 = texture(uNormTex0, vBaseXZ / uTileLengths.x);
-            vec2 slope0 = (n0.rg * 2.0 - 1.0) * 1.95 * vShoalAtten * vFarFade;
+            vec2 slope0 = (n0.rg * 2.0 - 1.0) * 1.95 * vShoalAtten * farSlopeFloor;
             float fold0 = n0.b * vShoalAtten * vFarFade;
+
+            // Cascade M (4th macro swell band) keeps long non-repeating swells crisp even from 160m Sky Fly altitude
+            vec4 nM = texture(uMacroDispTex, vBaseXZ / max(uTileMacro, 48.0));
+            vec2 slopeM = (nM.gb * 2.0 - 1.0) * 1.40 * 0.36 * vShoalAtten;
+            slope0 += slopeM;
 
             // Golden-ratio 37-degree rotated distant swell octave breaks open-ocean periodicity near horizon
             float farTileMix = smoothstep(24.0, 88.0, camDist);
@@ -773,7 +1202,7 @@ object ShaderLibrary {
                 vec2 farSlopeWorld = vec2(
                     farSlopeRaw.x * 0.7986 + farSlopeRaw.y * 0.6018,
                     -farSlopeRaw.x * 0.6018 + farSlopeRaw.y * 0.7986
-                ) * vShoalAtten * vFarFade;
+                ) * vShoalAtten * farSlopeFloor;
                 slope0 = mix(slope0, (slope0 * 0.56 + farSlopeWorld * 0.60), farTileMix * 0.72);
                 fold0 = mix(fold0, max(fold0, n0Far.b * vShoalAtten * vFarFade * 0.85), farTileMix * 0.55);
             }
@@ -805,81 +1234,142 @@ object ShaderLibrary {
             );
             vec2 microSlope = (slopeMicroA * 0.34 * microFade + slopeMicroBWorld * 0.19 * fineFade) * windCap * detailScale;
 
-            // 2. Infinite-resolution 32-node drifting Kelvin V-Wake normal tilt & lacy prop wash
+            // 2. Hybrid Path-Aligned Symmetric Kelvin V-Wake + Subtle Dispersive Ripple Slopes
             vec2 wakeSlope = vec2(0.0);
             float propWashFoam = 0.0;
             float kelvinCrestFoam = 0.0;
             if (uUseWorldFields == 1) {
                 vec2 wakeUv = (vWorldPos.xz - uWakeOrigin) / max(uWakeWorldSize, 1.0);
                 if (wakeUv.x > 0.02 && wakeUv.x < 0.98 && wakeUv.y > 0.02 && wakeUv.y < 0.98) {
-                    float texel = 1.0 / 96.0;
-                    float hC = (texture(uWakeTex, wakeUv).r - 0.5) * 0.70;
-                    float hX = (texture(uWakeTex, wakeUv + vec2(texel, 0.0)).r - 0.5) * 0.70;
-                    float hZ = (texture(uWakeTex, wakeUv + vec2(0.0, texel)).r - 0.5) * 0.70;
+                    float texel = max(uWakeInvRes, 1.0 / 256.0);
+                    float hC  = (texture(uWakeTex, wakeUv).r - 0.5) * 2.0;
+                    float hXp = (texture(uWakeTex, wakeUv + vec2(texel, 0.0)).r - 0.5) * 2.0;
+                    float hXm = (texture(uWakeTex, wakeUv - vec2(texel, 0.0)).r - 0.5) * 2.0;
+                    float hZp = (texture(uWakeTex, wakeUv + vec2(0.0, texel)).r - 0.5) * 2.0;
+                    float hZm = (texture(uWakeTex, wakeUv - vec2(0.0, texel)).r - 0.5) * 2.0;
                     float metersPerTexel = max(uWakeWorldSize * texel, 0.05);
-                    wakeSlope += vec2(hX - hC, hZ - hC) / metersPerTexel * 1.25;
-                    kelvinCrestFoam = max(kelvinCrestFoam, max(hC, 0.0) * 2.2);
-                    propWashFoam = max(propWashFoam, max(hC, 0.0) * 1.7);
+                    // Physical 3D dispersive wake wave normals + surging bow/Kelvin crest foam
+                    vec2 wGrad = vec2(hXp - hXm, hZp - hZm) / (2.0 * metersPerTexel);
+                    wakeSlope += wGrad * 1.45;
+                    float gradMag = length(wGrad);
+                    propWashFoam = max(propWashFoam, max(hC, 0.0) * 0.24 + smoothstep(0.16, 0.62, gradMag) * max(hC, 0.0) * 0.44);
                 }
-            } else if (camDist < 85.0) {
-                for (int i = 0; i < 32; i++) {
+            }
+            float seaDisperse = clamp(max(uWindSpeed - 2.2, 0.0) * 0.048 + uWaveHeight * 0.46 + uStormFactor * 0.36, 0.0, 1.55);
+            float wakeAgeSum = 0.0;
+            float wakeAgeWeight = 0.0;
+            vec2 waveShear = (slope0 + slope1 * 0.55) * (0.48 + uWaveHeight * 0.35) + uWindDir * (vWaveElev * 0.42);
+            if (camDist < 260.0) {
+                float baseMaxWakeAge = mix(6.8, 3.6, clamp(seaDisperse * 0.65, 0.0, 1.0));
+                float wakeTurb = sin(vWorldPos.x * 2.9 + vWorldPos.z * 2.3 - uTime * 3.4) * 0.5
+                    + cos(vWorldPos.x * 5.7 - vWorldPos.z * 4.1 + uTime * 2.1) * 0.5;
+                float swirlTurb = sin(vWorldPos.x * 1.4 - vWorldPos.z * 1.7 + uTime * 1.8) * 0.55
+                    + cos(vWorldPos.x * 3.8 + vWorldPos.z * 3.2 - uTime * 2.7) * 0.45;
+                for (int i = 0; i < 56; i++) {
                     vec4 wp = uWakePoints[i];
+                    float wScale = max(uWakeDirs[i].z, 0.50);
+                    float persistScale = max(uWakeDirs[i].w, 0.65);
+                    float maxWakeAge = baseMaxWakeAge * persistScale;
                     float age = uTime - wp.z;
-                    if (age <= 0.02 || age > 6.5 || wp.w <= 0.05) continue;
+                    if (age <= 0.002 || age > maxWakeAge || wp.w <= 0.05) continue;
 
                     vec2 delta = vWorldPos.xz - wp.xy;
-                    if (dot(delta, delta) > 42.0) continue;
+                    float maxNodeRad = 9.0 * max(1.0, wScale * 0.95);
+                    if (dot(delta, delta) > maxNodeRad * maxNodeRad) continue;
 
                     vec2 fwd = uWakeDirs[i].xy;
                     vec2 right = vec2(-fwd.y, fwd.x);
-                    float along = dot(delta, fwd);
-                    float across = dot(delta, right);
+                    // Passing swells and wind shear bend & stretch older wake foam while calm water stays crisp
+                    vec2 shearedDelta = delta - waveShear * (age * seaDisperse * 0.34);
+                    float along = dot(shearedDelta, fwd);
+                    float across = dot(shearedDelta, right);
 
-                    float alongEnv = exp(-(along * along) / 1.40);
-                    if (alongEnv < 0.012) continue;
+                    float alongWidth = (0.52 * wScale * wScale + 0.72) + age * seaDisperse * 0.52;
+                    float alongEnv = exp(-(along * along) / alongWidth);
+                    if (alongEnv < 0.01) continue;
 
-                    float lifeFade = smoothstep(0.02, 0.18, age) * exp(-age * 0.34) * wp.w;
+                    float rootW = sqrt(wScale);
+                    float hullMassMix = smoothstep(0.55, 4.2, wScale);
+                    float decayRate = (0.28 + seaDisperse * 0.24) / persistScale;
+                    float speedBoost = clamp(wp.w, 0.25, 2.85);
+                    float lifeFade = smoothstep(0.002, 0.024, age) * exp(-age * decayRate) * speedBoost;
+                    float dilute = 1.0 / (1.0 + age * (0.18 + seaDisperse * 0.22));
 
-                    float propWidth = 0.30 + age * 0.19;
-                    float propMask = exp(-(across * across) / (propWidth * propWidth)) * alongEnv * lifeFade;
-                    propWashFoam = max(propWashFoam, propMask * 0.86);
+                    // Organic swirling turbulence breaks stiff straight edges into frothy swirling ribbons
+                    float turbShift = (wakeTurb * 0.65 + swirlTurb * 0.35) * (0.055 + age * (0.13 + seaDisperse * 0.15)) * rootW;
+                    float acrossTurb = across + turbShift;
 
-                    float armOffset = 0.42 + age * 0.84;
-                    float armWidth = 0.22 + age * 0.11;
-                    float sideDist = abs(across) - armOffset;
+                    // Frothy swirling stern prop wash scaled proportionally by vessel beam, weight, and speed
+                    float propWidth = (0.19 * wScale) + age * (0.095 * rootW + seaDisperse * 0.24);
+                    propWidth *= (1.0 + wakeTurb * 0.20 + swirlTurb * 0.10);
+                    float twinSplit = (0.085 * wScale) * exp(-age * 2.2);
+                    float propDist = max(abs(acrossTurb) - twinSplit, 0.0);
+                    float propMask = exp(-(propDist * propDist) / (propWidth * propWidth)) * alongEnv * lifeFade;
+                    float propContrib = propMask * mix(0.68, 0.92, hullMassMix) * dilute;
+                    propWashFoam = max(propWashFoam, propContrib);
+
+                    // Guaranteed two-sided symmetric port & starboard Kelvin diverging V-arms scaled to vessel beam
+                    float armOffset = (0.46 * wScale) + age * (0.78 * (0.65 + 0.35 * rootW)) * (0.65 + 0.35 * min(speedBoost, 1.8));
+                    float armWidth = (0.21 * rootW) + age * (0.10 * rootW + seaDisperse * 0.28);
+                    float sideDist = abs(acrossTurb) - armOffset;
                     float armEnv = exp(-(sideDist * sideDist) / (armWidth * armWidth)) * alongEnv * lifeFade;
 
-                    float wavePhase = sideDist * 6.4;
-                    float slopeMag = armEnv * (-sin(wavePhase) * 0.28 - (sideDist / max(armWidth * armWidth, 0.05)) * cos(wavePhase) * 0.05);
+                    float wavePhase = sideDist * (6.8 / rootW);
+                    float slopeMag = armEnv * (-sin(wavePhase) * 0.36 - (sideDist / max(armWidth * armWidth, 0.05)) * cos(wavePhase) * 0.06);
                     float sideSign = (across >= 0.0) ? 1.0 : -1.0;
                     wakeSlope += right * (sideSign * slopeMag);
-                    kelvinCrestFoam = max(kelvinCrestFoam, armEnv * smoothstep(3.9, 0.15, age) * 0.64);
+                    float armContrib = armEnv * (1.0 - smoothstep(0.18, max(maxWakeAge, 0.20), age)) * mix(0.56, 0.90, hullMassMix) * dilute;
+                    kelvinCrestFoam = max(kelvinCrestFoam, armContrib);
+
+                    float contrib = max(propContrib, armContrib);
+                    if (contrib > 0.02) {
+                        wakeAgeSum += age * contrib;
+                        wakeAgeWeight += contrib;
+                    }
                 }
             }
 
-            // 3. Per-pixel interactive touch, raindrop & buoy splash ripples
+            // 3. Macro interactive touch & prop splashdown ripples + high-frequency procedural capillary rain rings
             vec2 rippleSlope = vec2(0.0);
             float touchFoam = 0.0;
-            if (camDist < 68.0) {
+            if (camDist < 62.0) {
                 for (int i = 0; i < 24; i++) {
                     vec4 r = uRipples[i];
                     float age = uTime - r.z;
-                    if (age <= 0.0 || age > 3.8 || r.w <= 0.001) continue;
+                    if (age <= 0.0 || age > 2.8 || r.w <= 0.001) continue;
                     vec2 diff = vWorldPos.xz - r.xy;
                     float dist = length(diff) + 0.001;
-                    float waveFront = age * 3.8;
+                    float waveFront = age * 2.15;
                     float d = dist - waveFront;
-                    if (abs(d) > 2.6) continue;
-                    float env = exp(-d * d * 1.45) * exp(-age * 0.95) * r.w;
-                    float arg = d * 6.2;
-                    float slope = env * (cos(arg) * 2.3 - sin(arg) * 1.4 * d) / dist;
+                    if (abs(d) > 1.35) continue;
+                    float env = exp(-d * d * 2.65) * exp(-age * 1.35) * r.w;
+                    float arg = d * 8.2;
+                    float slope = env * (cos(arg) * 2.1 - sin(arg) * 1.2 * d) / dist;
                     rippleSlope += diff * slope;
-                    touchFoam = max(touchFoam, env * 1.35 * smoothstep(2.0, 0.0, age));
+                    touchFoam = max(touchFoam, env * 0.44 * (1.0 - smoothstep(0.0, 0.95, age)));
+                }
+            }
+
+            float rainDistFade = (1.0 - smoothstep(14.0, 48.0, camDist)) * smoothstep(0.02, 0.22, max(pixelDepth, 0.0));
+            vec2 rainSlope = computeCapillaryRainSlope(vWorldPos.xz, uTime, uRainIntensity, rainDistFade);
+
+            // Sample hybrid baked coastal SDF & dynamic swash/breaker bore if in coastal domain
+            vec4 coastalData = vec4(1.0, 0.5, 0.0, 1.0);
+            vec4 swashData = vec4(0.0);
+            vec2 breakerSlope = vec2(0.0);
+            if (uMode == 1 && uHasCoastalSwash == 1) {
+                vec2 coastalUv = vec2((vWorldPos.x + 96.0) / 192.0, (vWorldPos.z + 80.0) / 136.0);
+                if (coastalUv.x > 0.01 && coastalUv.x < 0.99 && coastalUv.y > 0.01 && coastalUv.y < 0.99) {
+                    coastalData = texture(uCoastalTex, coastalUv);
+                    swashData = texture(uSwashTex, coastalUv);
+                    vec2 surfDir = normalize(coastalData.gb * 2.0 - 1.0 + vec2(1e-4, 0.0));
+                    // Peeling shoreward breaker front tilts surface toward the beach for luminous sunlit curls
+                    breakerSlope = surfDir * (swashData.a * 0.58);
                 }
             }
 
             // Reconstruct smooth liquid per-pixel FFT surface normal
-            vec2 totalSlope = slope0 + slope1 + microSlope + wakeSlope + rippleSlope;
+            vec2 totalSlope = slope0 + slope1 + microSlope + wakeSlope + rippleSlope + rainSlope + breakerSlope;
             vec3 N = normalize(vec3(-totalSlope.x, 1.0, -totalSlope.y));
 
             // 4. UNDERWATER UNDERSIDE PATH (Snell's Window + Total Internal Reflection)
@@ -893,18 +1383,18 @@ object ShaderLibrary {
 
                 vec3 refrRay = refract(-V, Ndown, eta);
                 if (length(refrRay) < 0.01) refrRay = vec3(0.0, 1.0, 0.0);
-                vec3 refrSky = computeSkyWithClouds(normalize(vec3(refrRay.x, max(refrRay.y, 0.04), refrRay.z)), L, uStormFactor, uCloudCoverage, uTime);
+                vec3 refrSky = computeSkyWithClouds(vWorldPos, normalize(vec3(refrRay.x, max(refrRay.y, 0.04), refrRay.z)), sunDir, uStormFactor, uCloudCoverage, uTime, true);
                 refrSky *= vec3(0.82, 0.96, 1.06);
 
-                vec3 tirCol = mix(vec3(0.008, 0.14, 0.25), vec3(0.03, 0.38, 0.48), clamp(cosI * 1.3, 0.0, 1.0));
+                vec3 tirCol = mix(vec3(0.008, 0.14, 0.25), vec3(0.03, 0.38, 0.48), clamp(cosI * 1.3, 0.0, 1.0)) * mix(0.24, 1.0, dayF);
                 float underCaust = causticPattern(vWorldPos.xz * 0.65 + Ndown.xz * 0.8, uTime);
-                tirCol += vec3(0.10, 0.46, 0.50) * underCaust * 0.36;
+                tirCol += vec3(0.10, 0.46, 0.50) * underCaust * 0.36 * mix(0.20, 1.0, dayF) * cloudVis;
 
                 float ringBand = smoothstep(0.75, 0.94, sinT2) * (1.0 - smoothstep(0.94, 1.06, sinT2));
-                vec3 colUnder = mix(tirCol, refrSky, snellMask) + vec3(0.35, 0.84, 0.98) * ringBand * 0.34;
+                vec3 colUnder = mix(tirCol, refrSky, snellMask) + vec3(0.35, 0.84, 0.98) * ringBand * 0.34 * mix(0.28, 1.0, dayF);
 
                 float uFog = 1.0 - exp(-camDist * (0.065 / max(uWaterClarity, 0.25)));
-                vec3 deepUnderFog = vec3(0.008, 0.16, 0.28);
+                vec3 deepUnderFog = vec3(0.008, 0.16, 0.28) * mix(0.24, 1.0, dayF);
                 colUnder = mix(colUnder, deepUnderFog, clamp(uFog, 0.0, 0.92));
                 fragColor = vec4(acesToneMap(colUnder * 1.15), 0.97);
                 return;
@@ -916,32 +1406,37 @@ object ShaderLibrary {
             float fresnel = clamp((F0 + (1.0 - F0) * pow(max(1.0 - NdotV, 0.0001), 4.6)) * uFresnelStrength, 0.0, 0.94);
 
             vec3 R = reflect(-V, N);
-            R.y = max(R.y, 0.022);
-            vec3 reflectedSky = computeSkyWithClouds(normalize(R), L, uStormFactor, uCloudCoverage, uTime);
+            R.y = max(R.y, 0.004);
+            vec3 reflectedSky = computeSkyWithClouds(vWorldPos, normalize(R), sunDir, uStormFactor, uCloudCoverage, uTime, false);
 
-            // Real-Time Half-Res Planar Water Reflections of Island Cliffs, Swaying Palms, Rocks & Patrol Cruiser
+            // Real-Time Optimized Planar Water Reflections of Island Cliffs, Swaying Palms, Rocks & Patrol Cruiser
             vec3 finalReflection = reflectedSky;
+            float planarCoverage = 0.0;
             if (uHasPlanarRefl == 1 && vReflClip.w > 0.02) {
                 vec2 baseReflUv = (vReflClip.xy / vReflClip.w) * 0.5 + 0.5;
                 vec2 reflPerturb = totalSlope * (0.040 / (1.0 + camDist * 0.024));
                 vec2 reflUv = baseReflUv + reflPerturb;
-                float edgeMask = smoothstep(0.0, 0.07, reflUv.x) * smoothstep(1.0, 0.93, reflUv.x)
-                    * smoothstep(0.0, 0.07, reflUv.y) * smoothstep(1.0, 0.93, reflUv.y);
+                float edgeMask = smoothstep(0.0, 0.07, reflUv.x) * (1.0 - smoothstep(0.93, 1.0, reflUv.x))
+                    * smoothstep(0.0, 0.07, reflUv.y) * (1.0 - smoothstep(0.93, 1.0, reflUv.y));
                 float distFade = 1.0 - smoothstep(45.0, 105.0, camDist);
                 float planarWeight = edgeMask * distFade * (1.0 - uStormFactor * 0.35);
                 if (planarWeight > 0.01) {
                     vec3 planarDisp = texture(uReflTex, clamp(reflUv, vec2(0.002), vec2(0.998))).rgb;
                     // Smooth inverse-ACES remap preserves sunlit vibrancy of palms, cliffs & boat without double-crushing
                     vec3 planarLinear = planarDisp / max(1.16 - planarDisp * 0.78, 0.22);
-                    finalReflection = mix(reflectedSky, planarLinear, clamp(planarWeight * 0.90, 0.0, 0.92));
+                    planarCoverage = clamp(planarWeight * 0.90, 0.0, 0.92);
+                    finalReflection = mix(reflectedSky, planarLinear, planarCoverage);
                 }
             }
 
-            // 6. True Screen-Space Snell Refraction & Physical Beer-Lambert RGB Depth Absorption
-            float safeDepth = max(vDepth, 0.0);
+            // 6. True Screen-Space Chromatic Snell Refraction & Physical Beer-Lambert RGB Depth Absorption
+            float safeDepth = max(pixelDepth, 0.0);
             float NdotL = max(dot(N, L), 0.0);
-            vec3 shallowScatter = mix(vec3(0.014, 0.56, 0.64), vec3(0.05, 0.26, 0.34), uStormFactor);
-            vec3 deepScatter = mix(vec3(0.005, 0.065, 0.21), vec3(0.016, 0.055, 0.11), uStormFactor);
+            float waterSunShadowRaw = sampleSunShadowRaw(vWorldPos, N, L);
+            float waterSunVis = cloudVis * mix(0.32, 1.0, waterSunShadowRaw);
+            float lightBodyScale = mix(0.22, 1.0, dayF) * mix(0.54, 1.0, waterSunVis);
+            vec3 shallowScatter = mix(vec3(0.014, 0.58, 0.66), vec3(0.05, 0.26, 0.34), uStormFactor) * lightBodyScale;
+            vec3 deepScatter = mix(vec3(0.005, 0.065, 0.21), vec3(0.016, 0.055, 0.11), uStormFactor) * lightBodyScale;
             float clarity = max(uWaterClarity, 0.20);
 
             float rawWaterDist = safeDepth;
@@ -962,12 +1457,20 @@ object ShaderLibrary {
                 if (refrSceneZ < waterLinearZ - 0.02) {
                     refrUv = screenUv;
                     refrSceneZ = sceneLinearZ;
+                    refrOffset = vec2(0.0);
                 }
                 refrWaterDist = max(refrSceneZ - waterLinearZ, 0.0);
 
-                // Decode scene color back to linear space to prevent double-tonemapping washout
-                vec3 refrDisplay = texture(uSceneColorTex, refrUv).rgb;
-                vec3 refrLinear = pow(max(refrDisplay, vec3(0.0001)), vec3(2.2));
+                // Shallow RGB chromatic Snell dispersion + accurate smooth inverse-ACES linear decode (no double-tonemapping washout!)
+                vec2 dispVec = refrOffset * (0.14 * (1.0 - smoothstep(2.5, 9.0, refrWaterDist)));
+                vec2 uvR = clamp(refrUv + dispVec, vec2(0.002), vec2(0.998));
+                vec2 uvB = clamp(refrUv - dispVec, vec2(0.002), vec2(0.998));
+                vec3 refrDisplay = vec3(
+                    texture(uSceneColorTex, uvR).r,
+                    texture(uSceneColorTex, refrUv).g,
+                    texture(uSceneColorTex, uvB).b
+                );
+                vec3 refrLinear = refrDisplay / max(1.16 - refrDisplay * 0.78, 0.22);
 
                 // Physical RGB Beer-Lambert. Jerlov types replace the artist clarity curve.
                 vec3 absorptionCoeff = (uColorMode == 1)
@@ -982,27 +1485,33 @@ object ShaderLibrary {
 
                 waterBody = mix(waterScatter, refrLinear * (0.94 + 0.12 * NdotL), transmittance * deepTurbidity);
 
-                // Half-resolution-equivalent SSR: fixed step count, sky on a miss, off when uSsrSteps is 0.
-                if (uSsrSteps > 0) {
+                // Fixed & streamlined SSR: proper NDC [-1,1]->[0,1] depth remap, linear HDR decode, and planar early-out
+                if (uSsrSteps > 0 && camDist < 85.0 && planarCoverage < 0.72) {
                     vec3 rd = normalize(R);
-                    vec3 marchPos = vWorldPos + rd * 0.6;
-                    float stepLen = 0.85;
-                    for (int s = 0; s < 24; s++) {
+                    vec3 marchPos = vWorldPos + rd * 0.55;
+                    float stepLen = 0.80;
+                    for (int s = 0; s < 14; s++) {
                         if (s >= uSsrSteps) break;
                         marchPos += rd * stepLen;
-                        stepLen *= 1.15;
+                        stepLen *= 1.22;
                         vec4 clip = uViewProj * vec4(marchPos, 1.0);
                         if (clip.w <= 0.05) break;
-                        vec2 suv = clip.xy / clip.w * 0.5 + 0.5;
+                        vec2 suv = (clip.xy / clip.w) * 0.5 + 0.5;
                         if (suv.x < 0.0 || suv.x > 1.0 || suv.y < 0.0 || suv.y > 1.0) break;
+                        float rayDepth01 = (clip.z / clip.w) * 0.5 + 0.5;
+                        if (rayDepth01 <= 0.0 || rayDepth01 >= 0.9999) break;
                         float sceneZ = linearizeDepth(texture(uSceneDepthTex, suv).r, uNearFar.x, uNearFar.y);
-                        float rayZ = linearizeDepth(clip.z / clip.w, uNearFar.x, uNearFar.y);
+                        float rayZ = linearizeDepth(rayDepth01, uNearFar.x, uNearFar.y);
                         float gap = rayZ - sceneZ;
-                        if (sceneZ > waterLinearZ + 0.15 && gap > 0.0 && gap < stepLen * 1.8) {
-                            vec3 hit = texture(uSceneColorTex, suv).rgb;
+                        if (sceneZ > waterLinearZ + 0.12 && sceneZ < uNearFar.y * 0.94 && gap > 0.0 && gap < stepLen * 1.85) {
+                            vec3 hitDisp = texture(uSceneColorTex, suv).rgb;
+                            vec3 hitLinear = hitDisp / max(1.16 - hitDisp * 0.78, 0.22);
                             float fade = 1.0 - float(s) / float(max(uSsrSteps, 1));
-                            float roughFade = 1.0 - smoothstep(50.0, 200.0, camDist);
-                            finalReflection = mix(finalReflection, hit, clamp(fade * roughFade, 0.0, 0.72));
+                            float edgeFade = smoothstep(0.0, 0.08, suv.x) * (1.0 - smoothstep(0.92, 1.0, suv.x))
+                                * smoothstep(0.0, 0.08, suv.y) * (1.0 - smoothstep(0.92, 1.0, suv.y));
+                            float roughFade = 1.0 - smoothstep(35.0, 85.0, camDist);
+                            float ssrWeight = clamp(fade * edgeFade * roughFade * (1.0 - planarCoverage * 0.55), 0.0, 0.72);
+                            finalReflection = mix(finalReflection, hitLinear, ssrWeight);
                             break;
                         }
                     }
@@ -1021,29 +1530,31 @@ object ShaderLibrary {
                 }
             }
 
-            // 7. Luminous Jade-Emerald Backlit Subsurface Scattering (SSS) through wave crests
+            // 7. Luminous Jade-Emerald Backlit Subsurface Scattering (SSS) through wave crests & peeling shore breakers
             vec3 backLightDir = normalize(L + N * 0.46);
             float sssView = pow(clamp(dot(V, -backLightDir), 0.0001, 1.0), 2.6);
-            float thinCrest = smoothstep(-0.06, 0.78, vWaveElev + 0.18 + fold0 * 0.32 + fold1 * 0.24);
-            vec3 sssColor = mix(vec3(0.018, 0.78, 0.66), vec3(0.035, 0.46, 0.44), uStormFactor);
-            waterBody += sssColor * (sssView * 0.90 + 0.22 * (1.0 - NdotV * 0.45)) * thinCrest * uSubsurfaceIntensity * (1.0 - uStormFactor * 0.20) * 0.60;
+            float thinCrest = smoothstep(-0.06, 0.78, vWaveElev + 0.18 + fold0 * 0.32 + fold1 * 0.24 + swashData.a * 0.45);
+            vec3 sssColor = mix(vec3(0.018, 0.80, 0.68), vec3(0.035, 0.46, 0.44), uStormFactor);
+            waterBody += sssColor * (sssView * 0.94 + 0.24 * (1.0 - NdotV * 0.45)) * thinCrest * uSubsurfaceIntensity * (1.0 - uStormFactor * 0.20) * mix(0.18, 1.0, dayF) * waterSunVis * 0.62;
 
             vec3 color = mix(waterBody, finalReflection, fresnel);
 
-            // 8. Slope-Variance (Toksvig) GGX Micro-Facet Sparkling Sun Path (HDR-boosted for Golden Hour Bloom)
+            // 8. Slope-Variance (Toksvig) GGX Micro-Facet Sparkling Sun / Moon Glitter Path (occluded by clouds & sun shadow map!)
             vec3 H = normalize(L + V);
             float NdotH = max(dot(N, H), 0.0001);
             float slopeVar = clamp(dot(microSlope, microSlope) * 0.14, 0.0, 0.075);
             float distBroaden = (1.0 - microFade) * 0.048;
-            float ggxSharpAlpha = clamp(mix(0.026, 0.090, uStormFactor) + distBroaden + slopeVar, 0.022, 0.18);
-            float ggxBroadAlpha = clamp(mix(0.125, 0.24, uStormFactor) + distBroaden * 0.5, 0.10, 0.30);
+            float ggxSharpAlpha = clamp(mix(0.024, 0.088, uStormFactor) + distBroaden + slopeVar, 0.020, 0.18);
+            float ggxBroadAlpha = clamp(mix(0.120, 0.24, uStormFactor) + distBroaden * 0.5, 0.10, 0.30);
 
-            float sunsetWarmth = (1.0 - smoothstep(0.08, 0.34, L.y)) * (1.0 - uStormFactor * 0.75);
-            float sparkle = distributionGGX(NdotH, ggxSharpAlpha) * mix(0.014, 0.022, sunsetWarmth);
-            float sheen = distributionGGX(NdotH, ggxBroadAlpha) * mix(0.019, 0.030, sunsetWarmth);
+            float sunsetWarmth = (1.0 - smoothstep(0.04, 0.34, clamp(sunDir.y, -0.2, 1.0))) * (1.0 - uStormFactor * 0.75);
+            float sparkle = distributionGGX(NdotH, ggxSharpAlpha) * mix(0.016, 0.024, sunsetWarmth);
+            float sheen = distributionGGX(NdotH, ggxBroadAlpha) * mix(0.020, 0.031, sunsetWarmth);
             float sunEnergy = (sparkle + sheen) * clamp(NdotL * 1.35 + 0.20, 0.0, 1.0) * (0.30 + 0.70 * fresnel + 0.24);
-            vec3 sunTint = mix(mix(vec3(1.0, 0.96, 0.86), vec3(1.0, 0.64, 0.28), sunsetWarmth), vec3(0.62, 0.70, 0.78), uStormFactor);
-            color += sunTint * min(sunEnergy, 5.6) * (1.0 - uStormFactor * 0.56);
+            float glitterFarTaper = smoothstep(0.0, 0.65, vFarFade) * (1.0 - smoothstep(140.0, 380.0, camDist));
+            vec3 celestialTint = getCelestialLightColor(sunDir, uStormFactor);
+            float glitterScale = mix(0.72, 1.0, dayF) * cloudVis * mix(0.08, 1.0, waterSunShadowRaw) * glitterFarTaper;
+            color += celestialTint * min(sunEnergy, 5.8) * (1.0 - uStormFactor * 0.56) * glitterScale;
 
             // 9. Two-Layer Aerated Ocean Foam (Submerged Turquoise Bubble Apron + Sunlit Micro-Bumped Whitecap Froth)
             vec2 flow1 = uWindDir * (uTime * (0.26 + uWindSpeed * 0.022));
@@ -1066,7 +1577,10 @@ object ShaderLibrary {
                 if (foamUv.x > 0.0 && foamUv.x < 1.0 && foamUv.y > 0.0 && foamUv.y < 1.0) {
                     worldFoam = texture(uFoamTex, foamUv).r;
                 }
-                crestFoam = clamp(worldFoam * (0.42 + 0.58 * combinedLace), 0.0, 1.0);
+                float worldBreakup = clamp(seaDisperse * 0.42, 0.0, 0.65);
+                float worldLace = mix(lace, combinedLace, clamp(0.32 + worldBreakup * 0.68, 0.0, 1.0));
+                float erodedWorld = smoothstep(0.06 + worldBreakup * 0.14, 0.62, worldFoam * (0.42 + 0.95 * worldLace)) * 0.88;
+                crestFoam = clamp(erodedWorld, 0.0, 1.0);
             } else {
                 float foamCore = smoothstep(uFoamThreshold + 0.12, uFoamThreshold + 0.42, crestSignal + (lace - 0.52) * 0.24);
                 float foamTrail = smoothstep(uFoamThreshold - 0.05, uFoamThreshold + 0.26, crestSignal * 0.88 + (combinedLace - 0.46) * 0.32)
@@ -1074,75 +1588,149 @@ object ShaderLibrary {
                 crestFoam = clamp(max(foamCore, foamTrail), 0.0, 1.0);
             }
 
-            // Drifting Kelvin V-wake & interactive ripple lace
-            float propLace = smoothstep(0.22, 0.62, propWashFoam * (0.48 + lace * 1.18)) * 0.94;
-            float armLace = smoothstep(0.24, 0.64, kelvinCrestFoam * (0.46 + lace * 1.16)) * 0.82;
-            float rippleLace = smoothstep(0.22, 0.62, touchFoam * (0.52 + lace * 0.95)) * 0.66;
+            // Drifting symmetric Kelvin V-wake with frothy swirling breakup & natural cellular lace gaps
+            float wakeAge = (wakeAgeWeight > 0.001) ? (wakeAgeSum / wakeAgeWeight) : 0.0;
+            float disperseBreakup = clamp(wakeAge * (0.16 + seaDisperse * 0.24), 0.0, 0.90);
+            float wakePattern = mix(lace, combinedLace, clamp(0.30 + disperseBreakup * 0.70, 0.0, 1.0));
+            float propSat = propWashFoam / (0.65 + propWashFoam * 0.55);
+            float armSat = kelvinCrestFoam / (0.65 + kelvinCrestFoam * 0.55);
+            float propLace = smoothstep(0.16 + disperseBreakup * 0.18, 0.56 + disperseBreakup * 0.14, propSat * (0.12 + wakePattern * 1.28))
+                * (0.94 - disperseBreakup * 0.22);
+            float armLace = smoothstep(0.16 + disperseBreakup * 0.18, 0.54 + disperseBreakup * 0.14, armSat * (0.14 + wakePattern * 1.26))
+                * (0.90 - disperseBreakup * 0.22);
+            float rippleLace = smoothstep(0.24, 0.68, touchFoam * (0.50 + lace * 0.85)) * 0.50;
             float wakeFoam = clamp(max(propLace, max(armLace, rippleLace)), 0.0, 1.0);
 
-            // Automatic pixel-exact contact foam wrapping every boulder, boat hull, buoy, crate & beach!
+            // View-angle-corrected waterline contact foam (vertical depth avoids camera-side hull skew!)
             float contactFoam = 0.0;
             if (uHasSceneRefraction == 1) {
-                float contactDist = min(rawWaterDist, refrWaterDist);
-                float contactPulse = 0.84 + 0.16 * sin(uTime * 3.4 - contactDist * 9.5 + lace * 3.2);
-                float tightRing = 1.0 - smoothstep(0.0, 0.22, contactDist);
-                float laceHalo = (1.0 - smoothstep(0.06, 0.66, contactDist)) * smoothstep(0.32, 0.68, combinedLace);
-                contactFoam = clamp(max(tightRing * (0.76 + lace * 0.24), laceHalo * 0.80) * contactPulse, 0.0, 1.0);
+                float vertContactDepth = min(rawWaterDist, refrWaterDist) * clamp(V.y, 0.30, 1.0);
+                float contactEnergy = clamp(0.24 + uWindSpeed * 0.032 + uWaveHeight * 0.38 + abs(vWaveElev) * 1.25 + uStormFactor * 0.38, 0.22, 1.0);
+                float contactPulse = 0.84 + 0.16 * sin(uTime * 2.6 - vertContactDepth * 7.5 + lace * 3.2);
+                float tightRing = (1.0 - smoothstep(0.0, 0.11, vertContactDepth)) * smoothstep(0.22, 0.72, lace);
+                float laceHalo = (1.0 - smoothstep(0.03, 0.34, vertContactDepth)) * smoothstep(0.38, 0.76, lace);
+                contactFoam = clamp(max(tightRing * 0.82, laceHalo * 0.64) * contactPulse * contactEnergy, 0.0, 0.85);
             }
 
-            // Dual-phase surging coastal swash + bathymetry-refracted breaking roller whitewater
+            // Natural Wave- & Environment-Driven Coastal Surf (driven by live FFT crests, wind exposure & cove shelter)
             float shoreFoam = 0.0;
-            if (uMode == 1) {
-                float swashA = sin(safeDepth * 5.6 - uTime * 2.85 + lace * 1.5) * 0.5 + 0.5;
-                float swashB = sin(safeDepth * 8.4 - uTime * 1.95 - streakLace * 1.8 + 2.1) * 0.5 + 0.5;
-                float nearShore = 1.0 - smoothstep(0.02, 1.55, safeDepth);
-                float edgeBand = 1.0 - smoothstep(0.0, 0.22, safeDepth);
-                float breakerRoller = vShoreBreak * (0.62 + 0.52 * lace);
-                float breakerBand = exp(-pow(max(abs(safeDepth - 0.86), 0.0001), 2.0) / 0.36) * swashA;
-                float surgeSheet = nearShore * max(swashA * 0.92, swashB * 0.62) * smoothstep(0.26, 0.64, combinedLace);
-                shoreFoam = clamp(max(max(edgeBand * (0.74 + lace * 0.30), breakerRoller), max(surgeSheet, breakerBand * smoothstep(0.28, 0.66, lace))), 0.0, 1.0);
+            if (uMode == 1 && safeDepth < 4.0) {
+                // Analytical outward beach normal from seabed gradient (points land -> sea)
+                float sbDx = getSeabedHeight(vWorldPos.xz + vec2(0.35, 0.0), 1) - pixelSeabed;
+                float sbDz = getSeabedHeight(vWorldPos.xz + vec2(0.0, 0.35), 1) - pixelSeabed;
+                vec2 shoreOutward = normalize(-vec2(sbDx, sbDz) + vec2(1e-5, 0.0));
+
+                // Incoming waves travel along uWindDir; coasts facing into -uWindDir take full surf impact
+                float windFacing = dot(shoreOutward, -uWindDir);
+                float windExposure = mix(0.24, 1.22, smoothstep(-0.65, 0.75, windFacing));
+
+                // Sheltered crescent lagoon inside the wide ~115m coastal bay naturally calms incoming swell
+                vec2 bayVec = (vWorldPos.xz - vec2(0.0, -14.0)) / vec2(22.0, 14.0);
+                float inBay = exp(-dot(bayVec, bayVec));
+                float shelterFactor = 1.0 - inBay * 0.52;
+
+                float seaEnergy = clamp(uWaveHeight * 0.62 + uWindSpeed * 0.032 + uStormFactor * 0.45, 0.07, 1.38);
+                float localSurfEnergy = clamp(seaEnergy * windExposure * shelterFactor, 0.05, 1.45);
+
+                // Irregular wave-set grouping breaks the shoreline into staggered independent wave tongues with clear gaps
+                vec2 windFlow = uWindDir * (uTime * (0.14 + uWindSpeed * 0.015));
+                float setGroupA = valueNoise(vWorldPos.xz * 0.12 - windFlow);
+                float setGroupB = valueNoise(vWorldPos.xz * 0.27 + vec2(4.1, -2.7) - windFlow * 1.35);
+                float setWarp = (setGroupA * 2.9 + setGroupB * 1.65) - 2.2;
+                float setEnvelope = smoothstep(0.24, 0.76, setGroupA * 0.65 + setGroupB * 0.35);
+
+                // Actual incoming FFT wave crest & steepness trigger shoaling breakers naturally
+                float waveArrival = clamp((vWaveElev + 0.03) * (2.4 + localSurfEnergy * 1.6) + max(fold0, fold1) * 0.95, 0.0, 1.5);
+                float surfFreq = 2.6 + localSurfEnergy * 0.9;
+                float surfSpeed = 1.15 + localSurfEnergy * 1.15;
+                float surgeWave = sin(safeDepth * surfFreq - uTime * surfSpeed + setWarp) * 0.5 + 0.5;
+                float secondaryWave = sin(safeDepth * (surfFreq * 1.62) - uTime * (surfSpeed * 0.78) - setWarp * 0.75 + 1.7) * 0.5 + 0.5;
+
+                // Offshore shoaling breaker zone widens only when wind/wave energy is high
+                float breakerOuter = 0.55 + localSurfEnergy * 1.75;
+                float breakerBand = smoothstep(0.18, 0.55 + localSurfEnergy * 0.35, safeDepth) * (1.0 - smoothstep(breakerOuter * 0.55, breakerOuter, safeDepth));
+                float breakerTrigger = smoothstep(0.46 - localSurfEnergy * 0.14, 0.92, surgeWave * (0.55 + waveArrival * 0.58) * (0.45 + setEnvelope * 0.85));
+                float rollerFoam = breakerBand * breakerTrigger * smoothstep(0.16, 0.65, localSurfEnergy) * (0.46 + 0.54 * lace);
+
+                // Broken, uneven swash tongue laps up the wet sand only where waves actually wash in (clear sand gaps between tongues!)
+                float swashReach = 0.14 + localSurfEnergy * 0.68 + waveArrival * 0.32;
+                float swashZone = 1.0 - smoothstep(0.01, swashReach, safeDepth);
+                float swashPulse = max(surgeWave * setEnvelope, secondaryWave * (0.42 + 0.58 * setGroupB) * 0.72);
+                float swashLace = swashZone * smoothstep(0.22, 0.84, swashPulse * (0.48 + waveArrival * 0.55 + localSurfEnergy * 0.42)) * smoothstep(0.24, 0.68, lace);
+
+                // Delicate intermittent waterline edge wisp (no solid 360-degree painted ring!)
+                float wetEdgeReach = 0.05 + localSurfEnergy * 0.11 + swashPulse * 0.08;
+                float wetEdgeWisp = (1.0 - smoothstep(0.0, wetEdgeReach, safeDepth)) * smoothstep(0.32, 0.78, lace * (0.65 + swashPulse * 0.55)) * clamp(0.22 + localSurfEnergy * 0.72, 0.22, 0.95);
+
+                shoreFoam = clamp(max(max(rollerFoam, swashLace * 0.92), wetEdgeWisp), 0.0, 1.0);
+                // Couple real-time SDF-refracted receding swash foam ribbons & peeling breaker bores
+                if (uHasCoastalSwash == 1) {
+                    float dynSwashRibbon = swashData.g * smoothstep(0.24, 0.72, lace) * 0.95;
+                    float dynBoreCrest = swashData.a * (0.48 + 0.52 * lace) * 0.92;
+                    shoreFoam = clamp(max(shoreFoam, max(dynSwashRibbon, dynBoreCrest)), 0.0, 1.0);
+                }
+                // Feather shoreline foam smoothly to zero before safeDepth == 4.0 to eliminate hard outer contour lines
+                float outerShoreFade = 1.0 - smoothstep(2.6, 3.95, safeDepth);
+                shoreFoam *= outerShoreFade;
             }
 
             float rawFoam = clamp(max(max(crestFoam, max(shoreFoam, contactFoam)), wakeFoam), 0.0, 1.0);
 
             // Layer 1: Submerged aerated turquoise bubble cloud apron surrounding every whitecap & wake
-            float apronMask = smoothstep(0.08, 0.58, rawFoam) * (0.55 + 0.45 * combinedLace);
-            vec3 apronCol = mix(vec3(0.18, 0.72, 0.76), vec3(0.30, 0.48, 0.54), uStormFactor);
-            color = mix(color, apronCol * (0.72 + 0.34 * NdotL), apronMask * 0.48);
+            float apronMask = smoothstep(0.08, 0.58, rawFoam) * (0.58 + 0.42 * lace);
+            vec3 apronCol = mix(vec3(0.18, 0.72, 0.76), vec3(0.30, 0.48, 0.54), uStormFactor) * mix(0.22, 1.0, dayF);
+            color = mix(color, apronCol * (0.72 + 0.34 * NdotL * waterSunVis), apronMask * 0.48);
 
-            // Layer 2: Sunlit thick frothy whitecap core with crevice self-shadow & crisp wet-bubble glint
-            float foamCap = smoothstep(0.24, 0.80, rawFoam * (0.82 + 0.36 * lace));
-            float foamCrevice = 0.84 + 0.16 * lace;
-            vec3 foamSunCol = mix(mix(vec3(0.97, 0.99, 1.0), vec3(1.0, 0.86, 0.74), sunsetWarmth * 0.65), vec3(0.76, 0.82, 0.86), uStormFactor);
-            vec3 foamShadowCol = mix(vec3(0.56, 0.70, 0.82), vec3(0.38, 0.46, 0.54), uStormFactor);
-            vec3 foamShaded = mix(foamShadowCol, foamSunCol, clamp(0.34 + 0.72 * NdotL, 0.0, 1.0)) * foamCrevice;
-            float foamSpec = pow(NdotH, 42.0) * 0.24 * (1.0 - uStormFactor * 0.65);
-            color = mix(color, foamShaded + sunTint * foamSpec, foamCap * 0.94);
+            // Layer 2: Normal-Mapped 3D Sunlit Frothy Whitecap Core (bumped foam micro-relief + crevice self-shadow + sun shadow map)
+            float foamCap = smoothstep(0.26, 0.84, rawFoam * (0.78 + 0.38 * lace));
+            if (foamCap > 0.005) {
+                // Finite-difference cellular lace gradient builds tactile 3D foam micro-normals
+                float laceX = computeCellularBubbleLace(vWorldPos.xz + vec2(0.09, 0.0), flow1, flow2, fineFade);
+                float laceZ = computeCellularBubbleLace(vWorldPos.xz + vec2(0.0, 0.09), flow1, flow2, fineFade);
+                vec3 foamN = normalize(N + vec3((lace - laceX) * 2.8, 0.0, (lace - laceZ) * 2.8) * (0.35 + 0.65 * fineFade));
+                float foamNdotL = max(dot(foamN, L), 0.0);
+                float foamNdotH = max(dot(foamN, H), 0.0001);
+                float foamCrevice = 0.80 + 0.22 * lace;
+                vec3 foamSunCol = celestialTint * mix(0.95, 1.04, dayF);
+                vec3 foamShadowCol = getCelestialAmbient(sunDir, uStormFactor, 0.75) * 1.42;
+                vec3 foamShaded = mix(foamShadowCol, foamSunCol, clamp((0.28 + 0.78 * foamNdotL) * waterSunVis, 0.0, 1.0)) * foamCrevice;
+                float foamSpec = pow(foamNdotH, 48.0) * 0.30 * (1.0 - uStormFactor * 0.65) * cloudVis * waterSunShadowRaw;
+                color = mix(color, foamShaded + celestialTint * foamSpec, foamCap * 0.90);
+            }
 
             float totalFoam = max(foamCap, apronMask * 0.42);
 
-            // 10. Crisp Pushed-Back Horizon Fog matching SKY_FRAG seamlessly
-            float fogAmt = 1.0 - exp(-pow(max(camDist * 0.0068, 0.0001), 2.0));
-            vec3 horizonSky = computeSkyColor(normalize(vec3(vWorldPos.x - uCamPos.x, 0.03, vWorldPos.z - uCamPos.z)), L, uStormFactor);
-            color = mix(color, horizonSky, clamp(fogAmt, 0.0, 1.0));
+            // 10. Seamless Atmospheric Horizon Match with Soft Haze (matching SKY_FRAG at dir.y -> 0, scaled cleanly for Sky Fly altitude)
+            vec3 viewToPixel = normalize(vWorldPos - uCamPos);
+            vec3 horizDir = normalize(vec3(viewToPixel.x, max(viewToPixel.y, 0.0002), viewToPixel.z));
+            float altFogLift = max(uCamPos.y - 18.0, 0.0) * 1.45;
+            float fogDist = max(camDist - (40.0 + altFogLift), 0.0);
+            float fogRate = mix(0.0040, 0.0058, clamp(uAtmosphereHaze, 0.0, 1.0)) * (1.0 + uStormFactor * 0.22);
+            float distFog = 1.0 - exp(-pow(fogDist * fogRate, 1.80));
+            float horizonLock = smoothstep(260.0 + altFogLift, 560.0 + altFogLift * 1.5, camDist);
+            float rimLock = 1.0 - smoothstep(0.0, 0.72, vFarFade);
+            float fogAmt = clamp(max(distFog, max(horizonLock, rimLock)), 0.0, 1.0);
+            vec3 horizonSky = computeAtmosphereSky(horizDir, sunDir, uStormFactor, uAtmosphereHaze, uTime, false);
+            color = mix(color, horizonSky, fogAmt);
 
             // Seamless shoreline feathering when using screen-space refraction; full opaque refraction body
             float alpha = 1.0;
             if (uHasSceneRefraction == 1) {
                 if (uMode == 1) {
-                    float edgeFeather = smoothstep(0.0, 0.06, rawWaterDist);
+                    float edgeFeather = smoothstep(0.0, 0.08, min(rawWaterDist, safeDepth));
                     alpha = clamp(max(edgeFeather, totalFoam * 0.92), 0.0, 1.0);
                 } else {
                     alpha = 1.0;
                 }
             } else if (uMode == 1) {
-                float edgeFeather = smoothstep(-0.02, 0.16, vDepth);
+                float edgeFeather = smoothstep(-0.02, 0.16, pixelDepth);
                 float depthOpacity = 1.0 - exp(-safeDepth * (0.70 / max(uWaterClarity, 0.24)));
                 float surfaceAlpha = max(depthOpacity, max(fresnel * 0.86, totalFoam * 0.96));
                 alpha = clamp(edgeFeather * max(surfaceAlpha, 0.34), 0.0, 1.0);
             }
 
-            fragColor = vec4(acesToneMap(color * 1.16), alpha);
+            float exposureScale = mix(1.16, 1.12, fogAmt);
+            fragColor = vec4(acesToneMap(color * exposureScale), alpha);
         }
     """
 
@@ -1174,6 +1762,8 @@ object ShaderLibrary {
     val SOLID_FRAG = """#version 300 es
         precision highp float;
         precision highp int;
+        precision highp sampler2DShadow;
+        precision highp sampler3D;
         in vec3 vWorldPos;
         in vec3 vNormal;
         in vec3 vLocalPos;
@@ -1183,7 +1773,7 @@ object ShaderLibrary {
         uniform vec3 uSunDir;
         uniform vec4 uColor;
         uniform vec3 uAccentColor;
-        uniform int uPatternType; // 0=solid, 1=buoy stripes, 2=crate, 3=cruiser hull, 4=tank floor, 5=cabin glass, 6=volcanic rock, 7=emissive nav light
+        uniform int uPatternType; // 0..14 vessels/props/glass, 15=weathered timber pier, 16=iridescent reef fish
         uniform float uTime;
         uniform float uStormFactor;
         uniform int uClipMode;
@@ -1192,8 +1782,17 @@ object ShaderLibrary {
         uniform float uTileL0;
         uniform float uCausticIntensity;
         uniform float uWaterClarity;
+        uniform sampler3D uCloudVolTex;
+        uniform int uCloudType;
+        uniform float uCloudCoverage;
+        uniform float uCloudAltitude;
+        uniform float uAtmosphereHaze;
+        uniform int uCloudShadowsEnabled;
+        uniform vec2 uWindDir;
+        uniform float uWindSpeed;
 
         $GLSL_TONEMAP_COMMON
+        $GLSL_SHADOW_COMMON
         $GLSL_NOISE_COMMON
         $GLSL_SKY_COMMON
 
@@ -1201,9 +1800,14 @@ object ShaderLibrary {
             if (uClipMode == 1 && vWorldPos.y < -0.08) discard;
 
             vec3 N = normalize(vNormal);
-            vec3 L = normalize(uSunDir);
+            if (uPatternType == 14 && !gl_FrontFacing) {
+                N = -N;
+            }
+            vec3 sunDir = normalize(uSunDir);
+            vec3 L = getCelestialLightDir(sunDir);
             vec3 V = normalize(uCamPos - vWorldPos);
             vec3 H = normalize(L + V);
+            vec2 windDir = (length(uWindDir) > 0.001) ? normalize(uWindDir) : vec2(0.0, 1.0);
 
             if (uPatternType == 7) {
                 fragColor = vec4(uColor.rgb, uColor.a);
@@ -1222,27 +1826,32 @@ object ShaderLibrary {
                 float border = step(0.41, max(abs(vLocalPos.x), abs(vLocalPos.z)));
                 base = mix(uAccentColor, uColor.rgb * (0.82 + 0.18 * plank), 1.0 - border * 0.55);
             } else if (uPatternType == 3) {
-                // Sleek cruiser hull: navy marine boot-stripe along waterline + crisp white topside + warm teak foredeck
-                float bootStripe = smoothstep(0.02, 0.08, vLocalPos.y) * (1.0 - smoothstep(0.14, 0.20, vLocalPos.y));
-                float teakDeck = smoothstep(0.75, 0.92, N.y) * smoothstep(0.36, 0.44, vLocalPos.y);
-                vec3 hullCol = mix(vec3(0.06, 0.16, 0.28), uColor.rgb, smoothstep(0.04, 0.10, vLocalPos.y));
-                hullCol = mix(hullCol, uAccentColor, bootStripe);
-                base = mix(hullCol, vec3(0.76, 0.58, 0.36), teakDeck * 0.85);
-                specPow = 72.0;
-                specStr = 0.56;
+                // Overhauled Patrol Cruiser hull: dark marine antifouling bottom + crisp navy boot-stripe + bright gelcoat white + planked teak cockpit/foredeck
+                float bootStripe = smoothstep(0.02, 0.06, vLocalPos.y) * (1.0 - smoothstep(0.11, 0.15, vLocalPos.y));
+                float sheerAccent = smoothstep(0.38, 0.42, vLocalPos.y) * (1.0 - smoothstep(0.45, 0.49, vLocalPos.y)) * (1.0 - smoothstep(0.65, 0.82, N.y));
+                float teakMask = smoothstep(0.76, 0.92, N.y) * smoothstep(0.16, 0.23, vLocalPos.y);
+                float plankSeam = smoothstep(0.06, 0.18, abs(fract(vLocalPos.x * 8.5 + 0.5) - 0.5));
+                vec3 teakCol = mix(vec3(0.42, 0.28, 0.14), vec3(0.76, 0.57, 0.35), 0.35 + 0.65 * plankSeam);
+                vec3 hullCol = mix(vec3(0.05, 0.13, 0.24), uColor.rgb, smoothstep(0.01, 0.06, vLocalPos.y));
+                hullCol = mix(hullCol, uAccentColor, max(bootStripe, sheerAccent * 0.72));
+                base = mix(hullCol, teakCol, teakMask * 0.90);
+                specPow = mix(84.0, 28.0, teakMask);
+                specStr = mix(0.62, 0.22, teakMask);
             } else if (uPatternType == 4) {
                 float c1 = abs(sin(vWorldPos.x * 2.4 + uTime * 1.4) * cos(vWorldPos.z * 2.4 - uTime * 1.1));
                 float c2 = abs(sin(vWorldPos.x * 3.1 - uTime * 1.1) * cos(vWorldPos.z * 2.9 + uTime * 1.6));
                 float caust = pow(clamp(1.0 - c1 * c2, 0.0001, 1.0), 4.0);
                 base = base + vec3(0.16, 0.46, 0.58) * caust * 0.65;
             } else if (uPatternType == 5) {
-                // Wheelhouse pilot cabin: white frame with glossy dark-tinted wraparound glass windows
-                float windowBand = smoothstep(0.16, 0.22, vLocalPos.y) * (1.0 - smoothstep(0.42, 0.48, vLocalPos.y)) * step(N.y, 0.65);
-                vec3 skyRefl = computeSkyColor(reflect(-V, N), L, uStormFactor);
-                vec3 glassCol = mix(vec3(0.05, 0.11, 0.18), skyRefl, 0.52);
+                // Glossy marine pilot cabin / fighter-jet canopy / bridge glazing with sky reflection
+                float isFullGlassMesh = 1.0 - smoothstep(0.25, 0.45, uColor.r);
+                float cabinWindowBand = smoothstep(0.22, 0.27, vLocalPos.y) * (1.0 - smoothstep(0.66, 0.72, vLocalPos.y)) * step(N.y, 0.68);
+                float windowBand = max(cabinWindowBand, isFullGlassMesh);
+                vec3 skyRefl = computeAtmosphereSky(reflect(-V, N), sunDir, uStormFactor, uAtmosphereHaze, uTime, true);
+                vec3 glassCol = mix(vec3(0.04, 0.09, 0.16), skyRefl, 0.60);
                 base = mix(uColor.rgb, glassCol, windowBand);
-                specPow = mix(48.0, 140.0, windowBand);
-                specStr = mix(0.40, 0.95, windowBand);
+                specPow = mix(54.0, 165.0, windowBand);
+                specStr = mix(0.42, 1.08, windowBand);
             } else if (uPatternType == 6) {
                 // Stratified coastal volcanic basalt boulder with crevice darkening, glossy wet splash zone & mossy top
                 float grain = fbm2(vWorldPos.xz * 2.1 + vec2(vWorldPos.y * 1.6));
@@ -1255,26 +1864,150 @@ object ShaderLibrary {
                 base *= mix(1.0, 0.52, wetBase);
                 specPow = mix(24.0, 88.0, wetBase);
                 specStr = mix(0.16, 0.54, wetBase);
+            } else if (uPatternType == 8) {
+                // Commercial 41.5m Container Freighter steel hull: copper-red antifouling, crisp white boot-stripe, deep navy freeboard, utility steel deck
+                float aboveWaterline = smoothstep(0.36, 0.46, vLocalPos.y);
+                float bootStripe = smoothstep(0.38, 0.44, vLocalPos.y) * (1.0 - smoothstep(0.54, 0.62, vLocalPos.y));
+                float deckMask = smoothstep(0.76, 0.90, N.y) * smoothstep(2.68, 2.84, vLocalPos.y);
+                float plateMod = 0.94 + 0.06 * sin(vLocalPos.z * 1.35);
+                vec3 hullCol = mix(uAccentColor, uColor.rgb, aboveWaterline) * plateMod;
+                hullCol = mix(hullCol, vec3(0.95, 0.96, 0.98), bootStripe);
+                base = mix(hullCol, vec3(0.44, 0.47, 0.50), deckMask * 0.92);
+                specPow = mix(34.0, 18.0, deckMask);
+                specStr = mix(0.32, 0.16, deckMask);
+            } else if (uPatternType == 9) {
+                // 16.6m Luxury Superyacht pearl-white finish with dark mirrored ribbon glass on Tier 1/3 & open glazed Tier 2 Upper Bridge
+                float hullBoot = smoothstep(0.20, 0.27, vLocalPos.y) * (1.0 - smoothstep(0.36, 0.43, vLocalPos.y));
+                float hullWindows = smoothstep(0.84, 0.92, vLocalPos.y) * (1.0 - smoothstep(1.24, 1.32, vLocalPos.y)) *
+                    smoothstep(-5.4, -4.2, vLocalPos.z) * (1.0 - smoothstep(4.0, 5.2, vLocalPos.z)) * step(N.y, 0.55);
+                float mainGlass = smoothstep(1.94, 2.04, vLocalPos.y) * (1.0 - smoothstep(2.66, 2.76, vLocalPos.y)) * step(N.y, 0.58);
+                float bridgeGlass = smoothstep(4.36, 4.44, vLocalPos.y) * (1.0 - smoothstep(4.84, 4.92, vLocalPos.y)) * step(N.y, 0.58);
+                float glassBand = max(hullWindows * 0.92, max(mainGlass, bridgeGlass));
+                float teakMask = smoothstep(0.78, 0.93, N.y) * (1.0 - smoothstep(1.88, 2.08, vLocalPos.y)) * smoothstep(0.52, 0.70, vLocalPos.y);
+                float plankSeam = smoothstep(0.06, 0.18, abs(fract(vLocalPos.x * 4.5 + 0.5) - 0.5));
+                vec3 teakCol = mix(vec3(0.46, 0.32, 0.18), vec3(0.78, 0.60, 0.38), 0.35 + 0.65 * plankSeam);
+                vec3 skyRefl = computeAtmosphereSky(reflect(-V, N), sunDir, uStormFactor, uAtmosphereHaze, uTime, true);
+                vec3 glassCol = mix(vec3(0.03, 0.06, 0.11), skyRefl, 0.62);
+                vec3 pearlHull = mix(vec3(0.06, 0.14, 0.24), uColor.rgb, smoothstep(0.18, 0.28, vLocalPos.y));
+                pearlHull = mix(pearlHull, uAccentColor, hullBoot);
+                pearlHull = mix(pearlHull, teakCol, teakMask * 0.92);
+                base = mix(pearlHull, glassCol, glassBand);
+                specPow = mix(92.0, 180.0, glassBand);
+                specStr = mix(0.68, 1.15, glassBand);
+            } else if (uPatternType == 10) {
+                // Corrugated 40-ft ISO steel shipping container ribs + structural corner frame seams
+                float rib = 0.85 + 0.15 * sin(vLocalPos.z * 14.0 + vLocalPos.x * 14.0);
+                float seamZ = smoothstep(0.025, 0.07, abs(fract(vLocalPos.z * 0.394) - 0.5));
+                float seamY = smoothstep(0.025, 0.07, abs(fract(vLocalPos.y * 1.00) - 0.5));
+                base = uColor.rgb * rib * (0.76 + 0.24 * seamZ * seamY);
+                specPow = 26.0;
+                specStr = 0.26;
+            } else if (uPatternType == 11) {
+                // Compact 3.1m Unlimited Racing Hydroplane glossy race livery + carbon-fiber inner tunnel & nose stripe
+                float carbonUnder = (1.0 - smoothstep(0.015, 0.07, vLocalPos.y)) +
+                    (1.0 - smoothstep(0.28, 0.37, abs(vLocalPos.x))) * (1.0 - smoothstep(0.07, 0.13, vLocalPos.y));
+                float raceStripe = smoothstep(0.10, 0.13, abs(vLocalPos.x)) * (1.0 - smoothstep(0.20, 0.23, abs(vLocalPos.x))) *
+                    smoothstep(0.13, 0.18, vLocalPos.y);
+                vec3 bodyCol = mix(uColor.rgb, uAccentColor, raceStripe);
+                base = mix(bodyCol, vec3(0.09, 0.10, 0.12), clamp(carbonUnder, 0.0, 1.0));
+                specPow = 128.0;
+                specStr = 0.86;
+            } else if (uPatternType == 12) {
+                // Backlit marine chartplotter / ECDIS / digital telemetry display inside helm console
+                vec2 pUv = vLocalPos.xz * 7.5 + vec2(vLocalPos.y * 9.0, vLocalPos.x * 5.0);
+                float grid = smoothstep(0.86, 0.96, max(abs(sin(pUv.x * 3.1416)), abs(sin(pUv.y * 3.1416))));
+                float sweep = 0.5 + 0.5 * sin(uTime * 2.4 + vLocalPos.x * 16.0 - vLocalPos.y * 12.0);
+                float bezel = step(0.88, max(abs(N.y), abs(N.x * 0.35)));
+                vec3 screenCol = mix(uAccentColor * 0.24, uColor.rgb, grid * 0.58 + sweep * 0.34);
+                screenCol = mix(screenCol, vec3(0.96, 0.68, 0.20), smoothstep(0.76, 0.96, sin(vLocalPos.x * 28.0 + 1.1)) * 0.42);
+                vec3 litDisplay = mix(screenCol * 1.24, vec3(0.08, 0.10, 0.13), bezel * 0.72);
+                fragColor = vec4(acesToneMap(litDisplay), 1.0);
+                return;
+            } else if (uPatternType == 13) {
+                // Interior walnut/teak console trim & stitched marine upholstery
+                float grain = sin(vLocalPos.z * 26.0 + fbm2(vLocalPos.xz * 8.0) * 3.5) * 0.5 + 0.5;
+                base = mix(uColor.rgb * 0.86, uAccentColor * (0.90 + 0.16 * grain), 0.36);
+                specPow = 32.0;
+                specStr = 0.24;
+            } else if (uPatternType == 14) {
+                // Two-way transparent marine glazing: light sea-green tint + natural Fresnel sky/sun reflections
+                float cosTheta = clamp(dot(N, V), 0.0, 1.0);
+                float schlick = 0.04 + 0.96 * pow(1.0 - cosTheta, 3.6);
+                vec3 skyRefl = computeAtmosphereSky(reflect(-V, N), sunDir, uStormFactor, uAtmosphereHaze, uTime, true);
+                float cloudVisGlass = sampleCloudShadow(
+                    vWorldPos, sunDir, uCloudType, uCloudCoverage, uCloudAltitude,
+                    windDir, uWindSpeed, uTime, uStormFactor, uCloudShadowsEnabled, uCloudVolTex
+                );
+                vec3 sunColGlass = getCelestialLightColor(sunDir, uStormFactor);
+                float glassSpec = pow(max(dot(N, H), 0.0001), 220.0) * 1.65 * cloudVisGlass;
+                vec3 tintedGlass = uColor.rgb * (0.28 + 0.34 * getDayFactor(sunDir));
+                vec3 glassCol = mix(tintedGlass, skyRefl, clamp(schlick * 1.18, 0.14, 0.92)) + sunColGlass * glassSpec;
+                float glassAlpha = clamp(mix(uColor.a, 0.62, schlick) + glassSpec * 0.35, 0.12, 0.72);
+                fragColor = vec4(acesToneMap(glassCol * 1.08), glassAlpha);
+                return;
+            } else if (uPatternType == 15) {
+                // Weathered tropical timber pier planks & submerged barnacle-darkened pilings
+                float grain = fbm2(vec2(vWorldPos.x * 4.5 + vWorldPos.y * 1.2, vWorldPos.z * 2.2));
+                float woodFiber = sin(vWorldPos.x * 22.0 + grain * 5.0) * 0.5 + 0.5;
+                vec3 dryWood = mix(uColor.rgb * 0.78, uAccentColor * 1.05, woodFiber * 0.55 + grain * 0.45);
+                float wetWaterline = 1.0 - smoothstep(-0.25, 0.55, vWorldPos.y);
+                float barnacleBand = (1.0 - smoothstep(-0.85, 0.15, vWorldPos.y)) * smoothstep(0.45, 0.78, valueNoise(vWorldPos.xz * 14.0 + vWorldPos.y * 8.0));
+                base = mix(dryWood, dryWood * vec3(0.42, 0.44, 0.38), wetWaterline * 0.85);
+                base = mix(base, vec3(0.22, 0.28, 0.20), barnacleBand * 0.55);
+                specPow = mix(22.0, 92.0, wetWaterline);
+                specStr = mix(0.16, 0.55, wetWaterline);
+            } else if (uPatternType == 16) {
+                // Iridescent schooling tropical reef fish scales with bright dorsal stripe
+                float scaleShimmer = 0.86 + 0.14 * sin(vLocalPos.z * 34.0 + vLocalPos.y * 18.0);
+                float belly = 1.0 - smoothstep(-0.08, 0.12, vLocalPos.y);
+                base = mix(uColor.rgb * scaleShimmer, vec3(0.92, 0.96, 0.98), belly * 0.48);
+                specPow = 110.0;
+                specStr = 0.72;
             }
 
-            float sunsetTint = (1.0 - smoothstep(0.08, 0.34, L.y)) * (1.0 - uStormFactor * 0.75);
-            vec3 sunLightCol = mix(vec3(0.95, 0.94, 0.90), vec3(1.0, 0.62, 0.32), sunsetTint);
-            float diff = max(dot(N, L), 0.0);
+            float cloudVis = sampleCloudShadow(
+                vWorldPos, sunDir, uCloudType, uCloudCoverage, uCloudAltitude,
+                windDir, uWindSpeed, uTime, uStormFactor, uCloudShadowsEnabled, uCloudVolTex
+            );
+            float sunShadowRaw = sampleSunShadowRaw(vWorldPos, N, L);
+            float directSunVis = cloudVis * mix(0.26, 1.0, sunShadowRaw);
+            vec3 sunLightCol = getCelestialLightColor(sunDir, uStormFactor);
+            float NdotL = max(dot(N, L), 0.0);
+            float NdotV = max(dot(N, V), 0.001);
+            float NdotH = max(dot(N, H), 0.0);
+            float VdotH = max(dot(V, H), 0.0);
             float hemi = N.y * 0.5 + 0.5;
-            vec3 ambient = mix(vec3(0.14, 0.24, 0.32), vec3(0.36, 0.48, 0.60), hemi) * (1.0 - uStormFactor * 0.35);
-            float spec = pow(max(dot(N, H), 0.0001), specPow) * specStr;
-            float fresnel = pow(max(1.0 - max(dot(N, V), 0.0), 0.0001), 3.0);
+            vec3 ambient = getCelestialAmbient(sunDir, uStormFactor, hemi);
 
-            vec3 col = base * (ambient + sunLightCol * diff * 0.90) + sunLightCol * spec;
+            // Cook-Torrance GGX PBR microfacet shading (derived seamlessly from per-material gloss & specStr)
+            float roughness = clamp(sqrt(2.0 / (specPow + 2.0)), 0.10, 0.88);
+            float a = roughness * roughness;
+            float a2 = a * a;
+            float dDenom = NdotH * NdotH * (a2 - 1.0) + 1.0;
+            float ggxD = a2 / max(3.14159265 * dDenom * dDenom, 0.0002);
+            float k = (roughness + 1.0) * (roughness + 1.0) * 0.125;
+            float gV = NdotV / max(NdotV * (1.0 - k) + k, 0.001);
+            float gL = NdotL / max(NdotL * (1.0 - k) + k, 0.001);
+            float f0Val = clamp(0.03 + specStr * 0.06, 0.03, 0.16);
+            float fresnelH = f0Val + (1.0 - f0Val) * pow(max(1.0 - VdotH, 0.0001), 5.0);
+            float ggxSpec = clamp((ggxD * gV * gL * fresnelH) / max(4.0 * NdotV * max(NdotL, 0.001), 0.01), 0.0, 4.5);
+            float fresnel = pow(max(1.0 - NdotV, 0.0001), 3.4);
 
-            // Live 3D FFT-warped RGB Chromatic Caustics projected onto submerged hulls, boulders, buoys & crates!
+            // Subtle grazing sky IBL reflection on glossy hulls, wet rock, and reef fish
+            vec3 envRefl = computeAtmosphereSky(reflect(-V, N), sunDir, uStormFactor, uAtmosphereHaze, uTime, false);
+            float envWeight = fresnel * (1.0 - roughness * 0.85) * specStr * 0.34;
+            vec3 col = base * (ambient + sunLightCol * NdotL * 0.94 * directSunVis)
+                + sunLightCol * ggxSpec * NdotL * cloudVis * sunShadowRaw * (0.75 + specStr * 0.65)
+                + envRefl * envWeight;
+
+            // Live 3D FFT-warped RGB Chromatic Voronoi Caustics projected onto submerged hulls, pier pilings, boulders, buoys & fish!
             if (uPatternType != 4 && vWorldPos.y < 0.04) {
                 float subDepth = max(0.0, -vWorldPos.y);
                 if (uCausticIntensity > 0.01) {
                     vec4 surfN = texture(uNormTex0, vWorldPos.xz / max(uTileL0, 1.0));
                     vec2 surfSlope = (surfN.rg * 2.0 - 1.0) * 1.45;
                     vec2 caustUv = vWorldPos.xz * 0.62 + vWorldPos.y * 0.18 + L.xz * subDepth * 0.28 + surfSlope * clamp(subDepth * 0.22, 0.05, 0.95);
-                    vec2 disp = vec2(0.032, 0.016);
+                    vec2 disp = vec2(0.034, 0.017);
                     vec3 cRgb = vec3(
                         causticPattern(caustUv + disp, uTime * 1.08),
                         causticPattern(caustUv, uTime * 1.08),
@@ -1282,13 +2015,13 @@ object ShaderLibrary {
                     );
                     float topFacing = clamp(N.y * 0.55 + 0.55, 0.15, 1.0);
                     float depthFade = exp(-subDepth * (0.28 / max(uWaterClarity, 0.22)));
-                    col += cRgb * sunLightCol * uCausticIntensity * depthFade * topFacing * 0.72;
+                    col += cRgb * sunLightCol * uCausticIntensity * depthFade * topFacing * cloudVis * mix(0.18, 1.0, sunShadowRaw) * 0.76;
                 }
 
-                // Underwater Beer-Lambert body tint (gentler when camera itself is submerged so underwater hulls shine!)
-                float attenRate = (uCameraUnderwater == 1) ? 0.42 : 1.55;
+                // Underwater Beer-Lambert body tint (gentler when camera itself is submerged so underwater hulls & fish shine!)
+                float attenRate = (uCameraUnderwater == 1) ? 0.38 : 1.50;
                 float subAtten = exp(-subDepth * attenRate);
-                col = mix(vec3(0.008, 0.12, 0.24), col, clamp(subAtten, 0.0, 1.0));
+                col = mix(vec3(0.008, 0.12, 0.24) * mix(0.24, 1.0, getDayFactor(sunDir)), col, clamp(subAtten, 0.0, 1.0));
             }
 
             if (uCameraUnderwater == 1 && uPatternType != 4) {
@@ -1401,8 +2134,10 @@ object ShaderLibrary {
         void main() {
             vec2 c = gl_PointCoord - vec2(0.5);
             if (uIsRain == 1) {
-                float streak = exp(-c.x * c.x * 65.0) * (1.0 - smoothstep(0.18, 0.5, abs(c.y)));
-                if (streak < 0.05) discard;
+                // Fine, delicate raindrop streak with slight natural wind slant
+                float sx = c.x + c.y * 0.14;
+                float streak = exp(-sx * sx * 145.0) * (1.0 - smoothstep(0.14, 0.48, abs(c.y)));
+                if (streak < 0.04) discard;
                 fragColor = vec4(uColor, streak * vAlpha);
             } else {
                 float r2 = dot(c, c);
@@ -1416,14 +2151,14 @@ object ShaderLibrary {
     """
 
     // =========================================================================
-    // 7. INSTANCED SUNLIT VOLUMETRIC SPRAY PLUMES & 3D RISING UNDERWATER BUBBLES
+    // 7. INSTANCED BILLOWING MIST CLOUDS, SUNLIT DROPLET CLUSTERS & 3D BUBBLES
     // =========================================================================
     const val SPRAY_BILLBOARD_VERT = """#version 300 es
         precision highp float;
         precision highp int;
         layout(location = 0) in vec2 aQuadPos;      // [-1..1] billboard quad corners
         layout(location = 1) in vec4 aInstPosSize;  // xyz = world position, w = world radius (m)
-        layout(location = 2) in vec4 aInstVelAlpha; // xyz = velocity, w = +alpha (spray) or -alpha (bubble)
+        layout(location = 2) in vec4 aInstVelAlpha; // xyz = velocity, w = <0 bubble, 0..1.5 mist, >1.5 (2+alpha) droplet cluster
 
         uniform mat4 uViewProj;
         uniform vec3 uCamRight;
@@ -1432,36 +2167,50 @@ object ShaderLibrary {
 
         out vec2 vUv;
         out vec3 vWorldPos;
-        out float vSignedAlpha;
+        out float vAlpha;
+        out float vStyle; // -1.0 = bubble, 0.0 = billowing mist cloud, +1.0 = sunlit droplet cluster
         out float vSeed;
 
         void main() {
             vec3 center = aInstPosSize.xyz;
             float size = aInstPosSize.w;
             vec3 vel = aInstVelAlpha.xyz;
-            float signedAlpha = aInstVelAlpha.w;
+            float encoded = aInstVelAlpha.w;
 
             vec2 local = aQuadPos;
+            float seed = fract(sin(dot(center.xz + vec2(size * 13.7, vel.y * 5.3), vec2(12.9898, 78.233))) * 43758.5453);
             vec3 worldPos;
 
-            if (signedAlpha >= 0.0) {
-                // Velocity-stretched billowing volumetric spray puff aligned to plume flight axis
+            if (encoded < 0.0) {
+                // Crisp spherical 3D rising underwater bubble
+                vStyle = -1.0;
+                vAlpha = -encoded;
+                worldPos = center + (uCamRight * local.x + uCamUp * local.y) * size;
+            } else if (encoded > 1.5) {
+                // Fine velocity-stretched spray jet filaments & sunlit micro-droplets aligned along ballistic arc
+                vStyle = 1.0;
+                vAlpha = clamp(encoded - 2.0, 0.0, 1.0);
                 vec2 velProj = vec2(dot(vel, uCamRight), dot(vel, uCamUp));
                 float speed2D = length(velProj);
-                vec2 dir2D = (speed2D > 0.15) ? (velProj / speed2D) : vec2(0.0, 1.0);
+                vec2 dir2D = (speed2D > 0.20) ? (velProj / speed2D) : vec2(0.0, 1.0);
                 vec2 perp2D = vec2(-dir2D.y, dir2D.x);
-                float stretch = 1.0 + clamp(speed2D * 0.16, 0.0, 0.72);
-                vec2 stretched = perp2D * (local.x * size) + dir2D * (local.y * size * stretch);
+                float stretch = 1.0 + clamp(speed2D * 0.20, 0.0, 1.75);
+                vec2 stretched = perp2D * (local.x * size * 0.82) + dir2D * (local.y * size * stretch);
                 worldPos = center + uCamRight * stretched.x + uCamUp * stretched.y;
             } else {
-                // Crisp spherical 3D rising underwater bubble
-                worldPos = center + (uCamRight * local.x + uCamUp * local.y) * size;
+                // Soft, randomly rotated billowing V-wing mist cloud (zero directional hair-comb streaks)
+                vStyle = 0.0;
+                vAlpha = encoded;
+                float ang = seed * 6.28318 + uTime * (0.22 + seed * 0.28);
+                float ca = cos(ang);
+                float sa = sin(ang);
+                vec2 rotLocal = vec2(local.x * ca - local.y * sa, local.x * sa + local.y * ca);
+                worldPos = center + (uCamRight * rotLocal.x + uCamUp * rotLocal.y) * size;
             }
 
             vUv = local;
             vWorldPos = worldPos;
-            vSignedAlpha = signedAlpha;
-            vSeed = fract(sin(dot(center.xz, vec2(12.9898, 78.233))) * 43758.5453);
+            vSeed = seed;
             gl_Position = uViewProj * vec4(worldPos, 1.0);
         }
     """
@@ -1469,9 +2218,11 @@ object ShaderLibrary {
     val SPRAY_BILLBOARD_FRAG = """#version 300 es
         precision highp float;
         precision highp int;
+        precision highp sampler3D;
         in vec2 vUv;
         in vec3 vWorldPos;
-        in float vSignedAlpha;
+        in float vAlpha;
+        in float vStyle;
         in float vSeed;
         out vec4 fragColor;
 
@@ -1486,6 +2237,7 @@ object ShaderLibrary {
 
         $GLSL_TONEMAP_COMMON
         $GLSL_NOISE_COMMON
+        $GLSL_SKY_COMMON
 
         float linearizeDepth(float d, float nearP, float farP) {
             return (nearP * farP) / max(farP - d * (farP - nearP), 0.0001);
@@ -1495,51 +2247,197 @@ object ShaderLibrary {
             float r2 = dot(vUv, vUv);
             if (r2 > 1.0) discard;
 
-            vec3 L = normalize(uSunDir);
+            vec3 sunDir = normalize(uSunDir);
+            vec3 L = getCelestialLightDir(sunDir);
             vec3 V = normalize(uCamPos - vWorldPos);
+            float dayF = getDayFactor(sunDir);
 
-            // Soft-particle depth fade eliminates hard clipping seams against rocks, hulls & sand
             float softFade = 1.0;
             if (uHasDepth == 1) {
                 vec2 screenUv = clamp(gl_FragCoord.xy * uInvViewport, vec2(0.001), vec2(0.999));
                 float partZ = linearizeDepth(gl_FragCoord.z, uNearFar.x, uNearFar.y);
                 float sceneZ = linearizeDepth(texture(uSceneDepthTex, screenUv).r, uNearFar.x, uNearFar.y);
-                softFade = smoothstep(0.0, 0.45, max(sceneZ - partZ, 0.0));
+                softFade = smoothstep(0.0, 0.16, max(sceneZ - partZ, 0.0));
             }
 
-            if (vSignedAlpha < 0.0) {
-                // 3D underwater buoyant bubble with crisp Fresnel turquoise rim & pinpoint sun glint
-                float alphaBase = -vSignedAlpha;
+            if (vStyle < -0.5) {
+                // 3D underwater buoyant bubble with crisp Fresnel turquoise rim & pinpoint glint
                 float r = sqrt(r2);
                 float rim = smoothstep(0.32, 0.92, r) * (1.0 - smoothstep(0.92, 1.0, r));
-                float glint = smoothstep(0.36, 0.02, length(vUv - vec2(-0.30, 0.32)));
-                vec3 bubCol = vec3(0.42, 0.88, 0.96) * (0.55 + rim * 0.95) + vec3(0.96, 0.99, 1.0) * glint * 1.15;
-                float bubAlpha = clamp((rim * 0.65 + glint * 0.85 + 0.10) * alphaBase * softFade, 0.0, 0.88);
+                float glint = 1.0 - smoothstep(0.02, 0.36, length(vUv - vec2(-0.30, 0.32)));
+                vec3 bubCol = (vec3(0.42, 0.88, 0.96) * (0.55 + rim * 0.95) + vec3(0.96, 0.99, 1.0) * glint * 1.15) * mix(0.32, 1.0, dayF);
+                float bubAlpha = clamp((rim * 0.65 + glint * 0.85 + 0.10) * vAlpha * softFade, 0.0, 0.88);
                 fragColor = vec4(acesToneMap(bubCol), bubAlpha);
                 return;
             }
 
-            // Sunlit volumetric sea-spray mist plume with billowing noise & warm backlit Mie rim
-            vec2 noiseUv = vUv * 2.15 + vec2(vSeed * 17.3, -uTime * 0.45 + vSeed * 9.1);
-            float n1 = valueNoise(noiseUv * 2.2);
-            float n2 = valueNoise(noiseUv * 4.9 + vec2(5.2, 2.8));
-            float cloud = n1 * 0.62 + n2 * 0.38;
+            vec3 sunCol = getCelestialLightColor(sunDir, uStormFactor);
 
-            float radial = pow(max(1.0 - r2, 0.0001), 1.45);
-            float density = radial * smoothstep(0.18, 0.82, cloud + radial * 0.45);
-            if (density < 0.02) discard;
+            if (vStyle > 0.5) {
+                // Feathered atomized water-spray streak + pinpoint sunlit micro-droplet glints (no polka-dot blobs)
+                vec2 anisoUv = vec2(vUv.x * 2.1, vUv.y * 0.95);
+                float streakFlow = valueNoise(vec2(anisoUv.x * 2.2 + vSeed * 13.7, anisoUv.y * 1.4 - uTime * 2.4));
+                float fineBreakup = valueNoise(vec2(anisoUv.x * 4.8 + vSeed * 7.1, anisoUv.y * 2.6 + streakFlow * 1.2));
+                float radial = pow(max(1.0 - r2, 0.0001), 1.85);
+                float wispMask = radial * smoothstep(0.24, 0.82, streakFlow * 0.58 + fineBreakup * 0.42 + radial * 0.28);
 
-            float sunsetTint = (1.0 - smoothstep(0.08, 0.34, L.y)) * (1.0 - uStormFactor * 0.75);
-            vec3 sunCol = mix(mix(vec3(1.0, 0.98, 0.93), vec3(1.0, 0.70, 0.38), sunsetTint), vec3(0.68, 0.74, 0.80), uStormFactor);
-            vec3 shadowCol = mix(vec3(0.46, 0.62, 0.76), vec3(0.28, 0.34, 0.42), uStormFactor);
+                float dropMask = 0.0;
+                float glintMask = 0.0;
+                for (int i = 0; i < 10; i++) {
+                    float fi = float(i);
+                    float a = fract(sin((vSeed * 43.1 + fi * 19.7) * 12.9898) * 43758.5453) * 6.28318;
+                    float radDist = 0.10 + 0.68 * fract(sin((vSeed * 71.3 + fi * 31.1) * 78.233) * 19341.23);
+                    vec2 center = vec2(cos(a) * 0.72, sin(a)) * radDist;
+                    float beadR = 0.024 + 0.026 * fract(sin((vSeed * 29.5 + fi * 47.9) * 37.719) * 28411.7);
+                    float d = length(vUv - center);
+                    float bead = (1.0 - smoothstep(beadR * 0.35, beadR, d)) * radial;
+                    float spec = 1.0 - smoothstep(beadR * 0.05, beadR * 0.45, length(vUv - (center + vec2(-0.18, 0.22) * beadR)));
+                    dropMask = max(dropMask, bead);
+                    glintMask = max(glintMask, spec * bead);
+                }
 
-            // Pseudo-volumetric top-to-bottom sun gradient + forward-scattered backlit silver lining
-            float topLit = clamp(vUv.y * 0.45 + 0.58 + (cloud - 0.5) * 0.32, 0.0, 1.0);
-            float backLight = pow(clamp(dot(-V, L), 0.0001, 1.0), 3.0) * (1.0 - radial * 0.55) * (1.0 - uStormFactor * 0.65);
-            vec3 col = mix(shadowCol, sunCol, topLit) + sunCol * backLight * 0.85;
+                float totalMask = clamp(wispMask * 0.66 + dropMask * 0.72, 0.0, 1.0);
+                if (totalMask < 0.02) discard;
 
-            float alpha = clamp(density * vSignedAlpha * softFade * 0.84, 0.0, 0.86);
-            fragColor = vec4(acesToneMap(col * 1.14), alpha);
+                vec3 beadWater = mix(vec3(0.76, 0.93, 0.98) * mix(0.24, 1.0, dayF), sunCol, 0.68 + dropMask * 0.28);
+                float backSparkle = pow(clamp(dot(-V, L), 0.0001, 1.0), 2.2) * (1.0 - uStormFactor * 0.45);
+                vec3 col = beadWater + sunCol * (glintMask * 1.15 + backSparkle * 0.58);
+                float alpha = clamp(totalMask * vAlpha * softFade * 0.76, 0.0, 0.72);
+                fragColor = vec4(acesToneMap(col * 1.15), alpha);
+                return;
+            }
+
+            // Isotropic domain-warped billowing sea-mist wisp (soft feathered edges without circular cutouts)
+            vec2 p = vUv * 2.15 + vec2(vSeed * 17.3, vSeed * 11.9);
+            mat2 rotA = mat2(0.80, -0.60, 0.60, 0.80);
+            mat2 rotB = mat2(0.54, 0.84, -0.84, 0.54);
+            vec2 warp = vec2(
+                valueNoise(rotA * p * 1.05 + vec2(uTime * 0.35, 1.7)) - 0.5,
+                valueNoise(rotB * p * 1.15 + vec2(4.2, -uTime * 0.30)) - 0.5
+            );
+            vec2 wp = p + warp * 0.84;
+            float n1 = valueNoise(rotA * wp * 1.25);
+            float n2 = valueNoise(rotB * wp * 2.55 + vec2(3.1, 6.4));
+            float n3 = valueNoise(rotA * wp * 5.10 + vec2(n1 * 1.2, n2 * 1.2));
+            float cloud = n1 * 0.48 + n2 * 0.34 + n3 * 0.18;
+
+            float radial = pow(max(1.0 - r2, 0.0001), 1.85);
+            float billow = smoothstep(0.30, 0.86, cloud + radial * 0.28);
+            float frothPocket = smoothstep(0.54, 0.88, n2 * 0.55 + n3 * 0.45) * radial;
+            float density = clamp(radial * billow * 0.64 + frothPocket * 0.26, 0.0, 1.0);
+            if (density < 0.015) discard;
+
+            vec3 mistShadow = getCelestialAmbient(sunDir, uStormFactor, 0.65) * 1.65;
+            float topLit = clamp(vUv.y * 0.34 + 0.64 + frothPocket * 0.32, 0.0, 1.0);
+            float backLight = pow(clamp(dot(-V, L), 0.0001, 1.0), 2.4) * (1.0 - radial * 0.38) * (1.0 - uStormFactor * 0.48);
+            vec3 col = mix(mistShadow, sunCol, topLit) + sunCol * (backLight * 0.72 + frothPocket * 0.22);
+
+            float alpha = clamp(density * vAlpha * softFade * 0.48, 0.0, 0.44);
+            fragColor = vec4(acesToneMap(col * 1.12), alpha);
+        }
+    """
+
+    // =========================================================================
+    // 8. DUAL-LAYER WATERLINE-ANCHORED 3D CURLING HULL SPRAY SHEET SHADER
+    // =========================================================================
+    const val SPRAY_SHEET_VERT = """#version 300 es
+        precision highp float;
+        precision highp int;
+        layout(location = 0) in vec3 aPos;
+        layout(location = 1) in vec4 aSheetData;  // x = u (0=waterline root..1=outer lip), y = v (0=bow..1=stern), z = alpha, w = jetSpeed
+        layout(location = 2) in vec2 aLayerSlope; // x = layerId (0=inner liquid curl, 1=outer frothy crest), y = curlSlope (-1..1)
+
+        uniform mat4 uViewProj;
+
+        out vec3 vWorldPos;
+        out vec2 vUv;
+        out float vAlpha;
+        out float vJetSpeed;
+        out float vLayerId;
+        out float vCurlSlope;
+
+        void main() {
+            vWorldPos = aPos;
+            vUv = aSheetData.xy;
+            vAlpha = aSheetData.z;
+            vJetSpeed = aSheetData.w;
+            vLayerId = aLayerSlope.x;
+            vCurlSlope = aLayerSlope.y;
+            gl_Position = uViewProj * vec4(aPos, 1.0);
+        }
+    """
+
+    val SPRAY_SHEET_FRAG = """#version 300 es
+        precision highp float;
+        precision highp int;
+        precision highp sampler3D;
+        in vec3 vWorldPos;
+        in vec2 vUv;
+        in float vAlpha;
+        in float vJetSpeed;
+        in float vLayerId;
+        in float vCurlSlope;
+        out vec4 fragColor;
+
+        uniform vec3 uCamPos;
+        uniform vec3 uSunDir;
+        uniform float uStormFactor;
+        uniform float uTime;
+
+        $GLSL_TONEMAP_COMMON
+        $GLSL_NOISE_COMMON
+        $GLSL_SKY_COMMON
+
+        void main() {
+            if (vAlpha <= 0.01) discard;
+            float u = clamp(vUv.x, 0.0, 1.0);
+            float v = clamp(vUv.y, 0.0, 1.0);
+            float isOuter = step(0.5, vLayerId);
+
+            // 2-stage turbulent curl domain warping -> organic branching froth fingers
+            float flow = uTime * (1.70 + vJetSpeed * 0.48 + isOuter * 0.35);
+            vec2 pBase = vec2(u * (2.6 + isOuter * 0.8) - flow, v * (6.8 + isOuter * 1.8) + isOuter * 4.3);
+            mat2 rot1 = mat2(0.80, -0.60, 0.60, 0.80);
+            mat2 rot2 = mat2(0.54, 0.84, -0.84, 0.54);
+            float wX = valueNoise(rot1 * pBase * 1.15 + vec2(1.9, 4.3)) - 0.5;
+            float wY = valueNoise(rot2 * pBase * 1.30 + vec2(7.1, 2.6)) - 0.5;
+            vec2 warped = pBase + vec2(wX, wY) * (0.90 + u * 1.25);
+
+            float fLarge = valueNoise(rot1 * vec2(warped.x * 1.05, warped.y * 1.65));
+            float fMid = valueNoise(rot2 * vec2(warped.x * 2.25 - flow * 0.40, warped.y * 2.85) + vec2(3.4, 1.8));
+            float fFine = valueNoise(rot1 * (warped * 4.90 - vec2(flow * 0.85, 0.0)) + vec2(fLarge * 1.55, fMid * 1.55));
+            float frothFingers = fLarge * 0.46 + fMid * 0.34 + fFine * 0.20;
+
+            float edgeProfile = fLarge * 0.52 + fMid * 0.32 + fFine * 0.16;
+            float irregularReach = 1.0 - smoothstep(0.36 + edgeProfile * 0.46, 0.66 + edgeProfile * 0.34, u);
+            float tornCrest = smoothstep(0.14 + u * (0.58 + isOuter * 0.10), 0.90, frothFingers + (1.0 - u) * (0.48 - isOuter * 0.12));
+
+            float rootBlend = smoothstep(0.0, mix(0.035, 0.14, isOuter), u);
+            float bowSternFade = smoothstep(0.0, 0.12, v) * (1.0 - smoothstep(0.82, 1.0, v));
+
+            float liquidVeil = (1.0 - isOuter) * (1.0 - smoothstep(0.06, 0.62, u)) * (0.56 + 0.44 * fLarge);
+            float frothyPlumes = smoothstep(0.28 + isOuter * 0.08, 0.80, frothFingers + (1.0 - u) * 0.18) * (0.42 + 0.58 * smoothstep(0.06, 0.44, u));
+            float dropletFlecks = pow(clamp(fFine * fMid * 1.65, 0.0, 1.0), 3.0) * smoothstep(0.25, 0.82, u);
+            float density = clamp(max(liquidVeil * 0.84, frothyPlumes * 0.96 + dropletFlecks * 0.55) * irregularReach * tornCrest * rootBlend * bowSternFade, 0.0, 1.0);
+            if (density < 0.015) discard;
+
+            vec3 sunDir = normalize(uSunDir);
+            vec3 L = getCelestialLightDir(sunDir);
+            vec3 V = normalize(uCamPos - vWorldPos);
+            float dayF = getDayFactor(sunDir);
+            vec3 sunWhite = getCelestialLightColor(sunDir, uStormFactor);
+            vec3 aquaBase = mix(vec3(0.36, 0.78, 0.88), vec3(0.40, 0.52, 0.62), uStormFactor) * mix(0.22, 1.0, dayF);
+            vec3 curlShadow = getCelestialAmbient(sunDir, uStormFactor, 0.62) * 1.65;
+
+            float archLight = clamp(0.58 + vCurlSlope * 0.32 + isOuter * 0.16, 0.28, 1.0);
+            float foamMix = clamp(smoothstep(0.05, 0.42, u) * 0.72 + frothyPlumes * 0.45 + isOuter * 0.30, 0.0, 1.0);
+            vec3 shadedFoam = mix(curlShadow, sunWhite, archLight);
+            float backLight = pow(clamp(dot(-V, L), 0.0001, 1.0), 2.2) * (1.0 - uStormFactor * 0.45);
+            vec3 col = mix(aquaBase * (0.72 + 0.34 * archLight), shadedFoam, foamMix) + sunWhite * (backLight * (0.55 + isOuter * 0.35) + dropletFlecks * 0.75);
+
+            float maxLayerAlpha = mix(0.86, 0.74, isOuter);
+            float finalAlpha = clamp(density * vAlpha * mix(0.94, 0.82, isOuter), 0.0, maxLayerAlpha);
+            fragColor = vec4(acesToneMap(col * 1.15), finalAlpha);
         }
     """
 }

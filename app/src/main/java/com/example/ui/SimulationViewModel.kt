@@ -11,10 +11,12 @@ import com.example.engine.model.SimulationMode
 import com.example.engine.model.SimulationParams
 import com.example.engine.model.SimulationPreset
 import com.example.engine.model.TouchMode
+import com.example.engine.model.VesselType
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlin.math.abs
 
 enum class ControlTab {
     PRESETS,
@@ -54,15 +56,34 @@ class SimulationViewModel : ViewModel() {
             SimulationMode.OPEN_OCEAN -> SimulationPreset.OPEN_OCEAN
             SimulationMode.PARTICLE_TANK -> SimulationPreset.DAM_BREAK
         }
-        val nextParams = SimulationParams.forPreset(targetPreset, cur.qualityTier, cur.autoQualityEnabled)
+        renderer.setBoatControl(0f, 0f)
+        renderer.setSkyFlightControl(0f, 0f, 0f, false)
+        val nextParams = SimulationParams.forPreset(
+            preset = targetPreset,
+            currentQuality = cur.qualityTier,
+            autoQuality = cur.autoQualityEnabled,
+            vesselType = cur.vesselType
+        )
         applyParams(nextParams)
     }
 
     fun selectPreset(preset: SimulationPreset) {
         val cur = _uiState.value.params
-        val nextParams = SimulationParams.forPreset(preset, cur.qualityTier, cur.autoQualityEnabled)
+        renderer.setBoatControl(0f, 0f)
+        renderer.setSkyFlightControl(0f, 0f, 0f, false)
+        val nextParams = SimulationParams.forPreset(
+            preset = preset,
+            currentQuality = cur.qualityTier,
+            autoQuality = cur.autoQualityEnabled,
+            vesselType = cur.vesselType
+        )
         applyParams(nextParams)
         renderer.enqueue(EngineCommand.ResetScene)
+    }
+
+    fun selectVessel(vessel: VesselType) {
+        if (_uiState.value.params.vesselType == vessel) return
+        updateParams { it.copy(vesselType = vessel) }
     }
 
     fun updateParams(transform: (SimulationParams) -> SimulationParams) {
@@ -89,14 +110,19 @@ class SimulationViewModel : ViewModel() {
         updateParams { it.copy(autoQualityEnabled = true) }
     }
 
-    /** Cycles Orbit -> Waterline Split -> Underwater Dive camera views smoothly. */
+    /** Cycles Orbit -> Captain Helm -> Sky Free-Flight -> Waterline Split -> Underwater Dive camera views smoothly. */
     fun cycleCameraViewMode() {
         val cur = _uiState.value.params
         if (cur.mode == SimulationMode.PARTICLE_TANK) return
         val next = when (cur.cameraViewMode) {
-            CameraViewMode.ORBIT -> CameraViewMode.WATERLINE_SPLIT
+            CameraViewMode.ORBIT -> CameraViewMode.CAPTAIN_FPV
+            CameraViewMode.CAPTAIN_FPV -> CameraViewMode.SKY_FLY
+            CameraViewMode.SKY_FLY -> CameraViewMode.WATERLINE_SPLIT
             CameraViewMode.WATERLINE_SPLIT -> CameraViewMode.UNDERWATER
             CameraViewMode.UNDERWATER -> CameraViewMode.ORBIT
+        }
+        if (cur.cameraViewMode == CameraViewMode.SKY_FLY && next != CameraViewMode.SKY_FLY) {
+            renderer.setSkyFlightControl(0f, 0f, 0f, false)
         }
         updateParams { it.copy(cameraViewMode = next) }
         renderer.enqueue(EngineCommand.SetCameraViewMode(next))
@@ -118,7 +144,50 @@ class SimulationViewModel : ViewModel() {
     }
 
     fun toggleBoatAutopilot() {
-        updateParams { it.copy(boatAutopilot = !it.boatAutopilot) }
+        val enabling = !_uiState.value.params.boatAutopilot
+        if (enabling) {
+            renderer.setBoatControl(0f, 0f)
+        }
+        updateParams {
+            it.copy(
+                boatAutopilot = enabling,
+                boatAnchored = if (enabling) false else it.boatAnchored
+            )
+        }
+    }
+
+    fun toggleBoatAnchor() {
+        val dropping = !_uiState.value.params.boatAnchored
+        if (dropping) {
+            renderer.setBoatControl(0f, 0f)
+        }
+        updateParams {
+            it.copy(
+                boatAnchored = dropping,
+                boatAutopilot = if (dropping) false else it.boatAutopilot
+            )
+        }
+    }
+
+    fun toggleFollowBoatCamera() {
+        if (_uiState.value.params.mode == SimulationMode.PARTICLE_TANK) return
+        updateParams { it.copy(followBoatCamera = !it.followBoatCamera) }
+    }
+
+    /**
+     * Streams lock-free manual boat throttle (-1..+1) and steer (-1..+1) directly to the GL renderer.
+     * Automatically disengages autopilot on first manual helm input so steering responds immediately.
+     */
+    fun onBoatControl(throttle: Float, steer: Float) {
+        renderer.setBoatControl(throttle, steer)
+        if ((abs(throttle) > 0.05f || abs(steer) > 0.05f) && _uiState.value.params.boatAutopilot) {
+            updateParams { it.copy(boatAutopilot = false) }
+        }
+    }
+
+    /** Streams lock-free 6-DOF Sky Free-Flight stick/altitude/boost input to the GL renderer. */
+    fun onSkyFlightControl(forward: Float, strafe: Float, vertical: Float, boost: Boolean) {
+        renderer.setSkyFlightControl(forward, strafe, vertical, boost)
     }
 
     fun togglePaddle() {
@@ -146,10 +215,16 @@ class SimulationViewModel : ViewModel() {
     }
 
     fun resetScene() {
+        renderer.setBoatControl(0f, 0f)
+        renderer.setSkyFlightControl(0f, 0f, 0f, false)
+        if (_uiState.value.params.boatAnchored) {
+            updateParams { it.copy(boatAnchored = false) }
+        }
         renderer.enqueue(EngineCommand.ResetScene)
     }
 
     fun resetCamera() {
+        renderer.setSkyFlightControl(0f, 0f, 0f, false)
         updateParams { it.copy(cameraViewMode = CameraViewMode.ORBIT) }
         renderer.enqueue(EngineCommand.ResetCamera)
     }
